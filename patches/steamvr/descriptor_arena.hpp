@@ -1,7 +1,6 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
-#include <array>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -50,20 +49,15 @@ private:
  }
 public:
  explicit DescriptorArena(Driver driver):driver_(driver){}
+ // Pools whose sets are freed one by one, as the compositor's long-lived
+ // pools are. Extension chains and other creation flags pass through.
  static bool matches(const VkDescriptorPoolCreateInfo&c){
-  if(c.pNext||c.flags!=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT||c.maxSets!=200||c.poolSizeCount!=4)return false;
-  std::array<uint32_t,4>counts{1600,800,3200,3200};std::array<bool,4>seen{};
-  for(uint32_t i=0;i<4;i++){
-   int j=-1;switch(c.pPoolSizes[i].type){case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:j=0;break;case VK_DESCRIPTOR_TYPE_SAMPLER:j=1;break;case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:j=2;break;case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:j=3;break;default:return false;}
-   if(seen[j]||counts[j]!=c.pPoolSizes[i].descriptorCount)return false;
-   seen[j]=true;
-  }return true;
+  return !c.pNext&&c.flags==VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT&&c.maxSets&&c.poolSizeCount;
  }
  void track(VkDescriptorPool handle,const VkDescriptorPoolCreateInfo&info,const VkAllocationCallbacks*a){
   if(!matches(info))return;
   auto r=std::make_shared<Root>();r->handle=handle;r->info=info;r->sizes.assign(info.pPoolSizes,info.pPoolSizes+info.poolSizeCount);r->info.pPoolSizes=r->sizes.data();r->hasAllocator=a!=nullptr;if(a)r->allocator=*a;r->children.push_back({handle,0});
   std::lock_guard<std::mutex>l(registryLock_);roots_.emplace(handle,r);
-  std::fprintf(stderr,"STEAMVR_ARENA registered root=%p capacity_per_pool=%u\n",(void*)handle,info.maxSets);
  }
  VkResult allocate(const VkDescriptorSetAllocateInfo*c,VkDescriptorSet*out){
   auto r=root(c->descriptorPool);if(!r)return driver_.allocate(driver_.device,c,out);

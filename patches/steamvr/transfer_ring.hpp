@@ -17,11 +17,10 @@
 
 class TransferRing {
 public:
- static constexpr uint64_t capacity=256ULL*1024*1024;
  struct Fields {uintptr_t mapped;VkBuffer buffer;VkDeviceMemory memory;uint64_t used;};
  struct Buffer {VkDeviceSize size;VkBufferUsageFlags usage;VkDeviceMemory memory=VK_NULL_HANDLE;VkDeviceSize offset=0;};
  struct Command {bool ended=false,submitted=false;uint64_t serial=0;};
- struct Ring {uintptr_t slot;Fields identity;pid_t owner=0;bool disabled=false;uint64_t lastEnd=UINT64_MAX,resets=0,lastSerial=0;std::unordered_map<VkCommandBuffer,Command> commands;};
+ struct Ring {uintptr_t slot;Fields identity;uint64_t capacity;pid_t owner=0;bool disabled=false;uint64_t lastEnd=UINT64_MAX,resets=0,lastSerial=0;std::unordered_map<VkCommandBuffer,Command> commands;};
  struct Completion {VkFence fence;uint64_t serial;};
  struct Driver {VkDevice device;PFN_vkGetDeviceProcAddr gdpa;VkPhysicalDeviceMemoryProperties memoryProperties{};};
  struct Spill {VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;void*mapped=nullptr;bool coherent=false;VkCommandBuffer command=VK_NULL_HANDLE;};
@@ -36,17 +35,20 @@ public:
  template<class T>T next(const char*n){return reinterpret_cast<T>(driver.gdpa(driver.device,n));}
  static bool read(uintptr_t address,Fields&out){iovec a{&out,sizeof(out)},b{reinterpret_cast<void*>(address),sizeof(out)};return process_vm_readv(getpid(),&a,1,&b,1,0)==ssize_t(sizeof(out));}
  static bool writeCursor(uintptr_t address){uint64_t zero=0;iovec a{&zero,8},b{reinterpret_cast<void*>(address+offsetof(Fields,used)),8};return process_vm_writev(getpid(),&a,1,&b,1,0)==8;}
- void created(VkBuffer b,const VkBufferCreateInfo&c){if(c.size==capacity&&c.usage==VK_BUFFER_USAGE_TRANSFER_SRC_BIT){std::lock_guard<std::mutex>g(lock);buffers[b]={c.size,c.usage};}}
+ // Candidates: transfer-source-only buffers. A ring is validated at mapping,
+ // and its capacity is the buffer's own size.
+ void created(VkBuffer b,const VkBufferCreateInfo&c){if(c.usage==VK_BUFFER_USAGE_TRANSFER_SRC_BIT){std::lock_guard<std::mutex>g(lock);buffers[b]={c.size,c.usage};}}
  void bound(VkBuffer b,VkDeviceMemory m,VkDeviceSize offset){std::lock_guard<std::mutex>g(lock);auto i=buffers.find(b);if(i!=buffers.end()){i->second.memory=m;i->second.offset=offset;}}
  bool mapped(VkDeviceMemory memory,VkDeviceSize offset,VkDeviceSize size,void**out){
-  if(offset||(size!=VK_WHOLE_SIZE&&size<capacity))return false;
+  if(offset)return false;
   std::lock_guard<std::mutex>g(lock);
-  for(auto&entry:buffers){auto&b=entry.second;if(b.memory!=memory||b.offset)continue;
+  for(auto&entry:buffers){auto&b=entry.second;if(b.memory!=memory||b.offset||(size!=VK_WHOLE_SIZE&&size<b.size))continue;
+   // The mapping's destination must be the {mapped, buffer, memory, used} tuple.
    Fields f{};auto slot=reinterpret_cast<uintptr_t>(out);
-   if(!read(slot,f)||f.mapped!=reinterpret_cast<uintptr_t>(*out)||f.buffer!=entry.first||f.memory!=memory||f.used>capacity)continue;
+   if(!read(slot,f)||f.mapped!=reinterpret_cast<uintptr_t>(*out)||f.buffer!=entry.first||f.memory!=memory||f.used>b.size)continue;
    if(rings.count(entry.first)){disable(rings.at(entry.first),"ring remapped");continue;}
-   rings.emplace(entry.first,Ring{slot,f,0,false,UINT64_MAX,0,0,{}});
-   std::fprintf(stderr,"STEAMVR_RING validated capacity=%llu buffer=%p cursor=%llu\n",(unsigned long long)capacity,(void*)entry.first,(unsigned long long)f.used);
+   rings.emplace(entry.first,Ring{slot,f,b.size,0,false,UINT64_MAX,0,0,{}});
+   std::fprintf(stderr,"STEAMVR_RING validated capacity=%llu buffer=%p cursor=%llu\n",(unsigned long long)b.size,(void*)entry.first,(unsigned long long)f.used);
    return true;
   }
   return false;
@@ -57,9 +59,9 @@ public:
  // before returning to SteamVR. Spill memory belongs to its command recording.
  std::optional<SpillScope> spill(uintptr_t slot,uint64_t size){
   std::lock_guard<std::mutex>g(lock);Fields f{};
-  if(!read(slot,f)||!size||size>=capacity||f.used>=capacity||size<capacity-f.used||(size<=65535&&size%4==0))return {};
+  if(!read(slot,f)||!size||(size<=65535&&size%4==0))return {};
   auto ri=rings.find(f.buffer);if(ri==rings.end())return {};
-  auto&r=ri->second;if(r.slot!=slot||r.identity.mapped!=f.mapped||r.identity.memory!=f.memory||!sameThread(r))return {};
+  auto&r=ri->second;if(size>=r.capacity||f.used>=r.capacity||size<r.capacity-f.used||r.slot!=slot||r.identity.mapped!=f.mapped||r.identity.memory!=f.memory||!sameThread(r))return {};
   auto unavailable=[](const char*stage)->std::optional<SpillScope>{std::fprintf(stderr,"STEAMVR_RING overflow staging unavailable: %s\n",stage);return {};};
   Spill a{};VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=size;bc.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
   if(next<PFN_vkCreateBuffer>("vkCreateBuffer")(driver.device,&bc,nullptr,&a.buffer)!=VK_SUCCESS)return unavailable("create buffer");
@@ -89,7 +91,7 @@ public:
   if(r.disabled||!sameThread(r))return;
   auto&command=r.commands[c];if(command.ended||command.submitted){disable(r,"copy outside fresh recording");return;}
   if(reusable.count(c)){disable(r,"upload recorded for resubmission");return;}
-  if(end!=UINT64_MAX&&end>capacity){disable(r,"copy exceeds allocation");return;}r.lastEnd=end;
+  if(end!=UINT64_MAX&&end>r.capacity){disable(r,"copy exceeds allocation");return;}r.lastEnd=end;
  }
  void ended(VkCommandBuffer c){std::lock_guard<std::mutex>g(lock);for(auto&entry:rings){auto i=entry.second.commands.find(c);if(i!=entry.second.commands.end())i->second.ended=true;}}
  // A recording without ONE_TIME_SUBMIT may be submitted again after its fence,
@@ -136,7 +138,7 @@ private:
   if(done)completions.erase(completions.begin(),completions.begin()+done);
   for(auto&entry:rings){auto&r=entry.second;if(r.disabled||!r.owner||r.lastEnd==UINT64_MAX||r.owner!=tid()||r.lastSerial>completedSerial)continue;
    bool complete=std::all_of(r.commands.begin(),r.commands.end(),[&](const auto&e){return e.second.submitted&&e.second.serial<=completedSerial;});if(!complete)continue;
-   Fields f{};if(!read(r.slot,f)||f.mapped!=r.identity.mapped||f.buffer!=r.identity.buffer||f.memory!=r.identity.memory||f.used>capacity){disable(r,"allocator identity changed");continue;}
+   Fields f{};if(!read(r.slot,f)||f.mapped!=r.identity.mapped||f.buffer!=r.identity.buffer||f.memory!=r.identity.memory||f.used>r.capacity){disable(r,"allocator identity changed");continue;}
    // Unknown image-layout sizes and partially reserved uploads never authorize reuse.
    if(!f.used||f.used!=r.lastEnd)continue;
    if(!writeCursor(r.slot)){disable(r,"cursor write failed");continue;}

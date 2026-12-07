@@ -1,15 +1,11 @@
 // Independent SteamVR diagnostic workaround; no dependency on Muxless VR Bridge.
 #include <vulkan/vk_layer.h>
-#include "../../shim/third_party/picosha2/picosha2.h"
 #include "patch_config.hpp"
-#include <array>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <execinfo.h>
 #include <memory>
-#include <unwind.h>
-#include <link.h>
 #include <chrono>
 #include <mutex>
 #include <unordered_map>
@@ -19,6 +15,7 @@
 #include "native_upload.hpp"
 #include "shared_resource_release.hpp"
 #include "overlay_texture_release.hpp"
+#include "room_setup_exit.hpp"
 namespace {
 struct Instance {VkInstance handle;PFN_vkGetInstanceProcAddr gipa;};
 struct Device {PFN_vkGetDeviceProcAddr gdpa;PFN_vkCreateDescriptorPool createPool;PFN_vkDestroyDevice destroy;std::shared_ptr<DescriptorArena> arena{};std::shared_ptr<TransferRing> ring{};};
@@ -51,6 +48,18 @@ bool configured(const char*filename){
  return value=="1";
 }
 bool patchSelected(const char*filename){return inCompositor()&&configured(filename);}
+// Room Setup creates its own instance before Mono loads the assembly, and
+// SteamVR's client library creates another after; repair at the first one
+// that finds it loaded.
+void repairRoomSetup(){
+ static std::mutex lock;static bool settled=false;
+ std::lock_guard<std::mutex>guard(lock);
+ if(settled||processName()!="steamvr_room_setup"||!configured("room-setup-exit.enabled"))return;
+ const auto result=steamvrRoomSetup::install();
+ if(result==steamvrRoomSetup::Result::pending)return;
+ settled=true;
+ std::fprintf(stderr,"STEAMVR_PATCHES room_setup_exit=%s\n",steamvrRoomSetup::describe(result));
+}
 bool descriptorEnabled(){
  static const bool enabled=patchSelected("descriptor-arena.enabled");
  return enabled;
@@ -59,18 +68,9 @@ bool ringEnabled(){
  static const bool enabled=patchSelected("transfer-ring.enabled");
  return enabled;
 }
+// Optional diagnostic: logs descriptor pool and set traffic. Off by default.
 bool observerEnabled(){
- static const bool enabled=[](){
-  if(!patchSelected("descriptor-observer.enabled"))return false;
-  // The optional diagnostic reads untagged native objects from unwind registers.
-  std::ifstream file("/proc/self/exe",std::ios::binary);
-  picosha2::hash256_one_by_one hash;
-  char block[16384];
-  while(file){file.read(block,sizeof(block));hash.process(block,block+file.gcount());}
-  if(!file.eof())return false;
-  hash.finish();
-  return picosha2::get_hash_hex_string(hash)=="7695e718ee0d070df596663d737b6a183aa650a2c66b90a035cc7f227a7a49e1";
- }();
+ static const bool enabled=patchSelected("descriptor-observer.enabled");
  return enabled;
 }
 Instance instanceFor(VkPhysicalDevice h){std::lock_guard<std::mutex>lock(mutex);return instances.at(key(h));}
@@ -86,35 +86,11 @@ VKAPI_ATTR VkResult VKAPI_CALL createPool(VkDevice d,const VkDescriptorPoolCreat
   for(unsigned i=0;i<c->poolSizeCount;i++)std::fprintf(stderr,"STEAMVR_OBSERVER pool-capacity pool=%p type=%u count=%u\n",(void*)*out,c->pPoolSizes[i].type,c->pPoolSizes[i].descriptorCount);
  }return result;
 }
-struct CacheOwner {uintptr_t renderer=0,state=0;uint32_t generation=0;uint64_t entries=0;std::array<unsigned char,0x120> bytes{};};
-CacheOwner captureOwner(){
- CacheOwner owner;
- static uintptr_t base=[](){uintptr_t b=0;dl_iterate_phdr([](dl_phdr_info*i,size_t,void*out){if(!i->dlpi_name||!i->dlpi_name[0]){*static_cast<uintptr_t*>(out)=i->dlpi_addr;return 1;}return 0;},&b);return b;}();
- struct Context {CacheOwner*owner;uintptr_t base;};Context data{&owner,base};
- _Unwind_Backtrace([](_Unwind_Context*c,void*raw){
-  auto&d=*static_cast<Context*>(raw);auto ip=_Unwind_GetIP(c);
-  if(ip!=d.base+0x438859)return _URC_NO_REASON;
-  auto&r=*d.owner;r.renderer=_Unwind_GetGR(c,14);r.state=_Unwind_GetGR(c,12);
-  if(!r.renderer||!r.state)return _URC_END_OF_STACK;
-  // Exact executable identity gates all layout-dependent reads.
-  std::memcpy(&r.generation,reinterpret_cast<void*>(r.renderer+0xe44),4);
-  uintptr_t begin=0,end=0;std::memcpy(&begin,reinterpret_cast<void*>(r.renderer+0x1060),8);std::memcpy(&end,reinterpret_cast<void*>(r.renderer+0x1068),8);
-  if(end>=begin&&(end-begin)%0x188==0&&(end-begin)/0x188<10000)r.entries=(end-begin)/0x188;
-  std::memcpy(r.bytes.data(),reinterpret_cast<void*>(r.state),r.bytes.size());
-  return _URC_END_OF_STACK;
- },&data);return owner;
-}
 VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice d,const VkDescriptorSetAllocateInfo*c,VkDescriptorSet*out){
  if(!observerEnabled()){auto ds=deviceFor(d);return ds.arena?ds.arena->allocate(c,out):reinterpret_cast<PFN_vkAllocateDescriptorSets>(ds.gdpa(d,"vkAllocateDescriptorSets"))(d,c,out);}
- auto owner=captureOwner();
  auto u=usageFor(d);uint64_t before=0;{std::lock_guard<std::mutex>lock(u->lock);before=u->pools[c->descriptorPool].live;}
  auto ds=deviceFor(d);auto result=ds.arena?ds.arena->allocate(c,out):reinterpret_cast<PFN_vkAllocateDescriptorSets>(ds.gdpa(d,"vkAllocateDescriptorSets"))(d,c,out);
  {std::lock_guard<std::mutex>lock(u->lock);auto&p=u->pools[c->descriptorPool];
-  if(owner.renderer){
-   std::fprintf(stderr,"STEAMVR_OWNER renderer=%p state=%p generation=%u entries=%llu key=",(void*)owner.renderer,(void*)owner.state,owner.generation,(unsigned long long)owner.entries);
-   for(auto byte:owner.bytes)std::fprintf(stderr,"%02x",byte);
-   std::fputc('\n',stderr);
-  }
   if(result==VK_SUCCESS){for(unsigned i=0;i<c->descriptorSetCount;i++){u->sets[out[i]]=c->descriptorPool;std::fprintf(stderr,"STEAMVR_SET allocate set=%p pool=%p layout=%p\n",(void*)out[i],(void*)c->descriptorPool,(void*)c->pSetLayouts[i]);}p.live+=c->descriptorSetCount;p.allocations+=c->descriptorSetCount;}
   std::fprintf(stderr,"STEAMVR_OBSERVER allocate pool=%p before=%llu request=%u after=%llu limit=%u total_allocated=%llu total_freed=%llu resets=%llu result=%d\n",(void*)c->descriptorPool,(unsigned long long)before,c->descriptorSetCount,(unsigned long long)p.live,p.limit,(unsigned long long)p.allocations,(unsigned long long)p.frees,(unsigned long long)p.resets,int(result));
  }
@@ -129,7 +105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL freeSets(VkDevice d,VkDescriptorPool pool,uint32_
   for(unsigned i=0;i<count;i++)if(u->sets.erase(sets[i])){if(p.live)p.live--;p.frees++;}
   std::fprintf(stderr,"STEAMVR_OBSERVER free pool=%p count=%u after=%llu\n",(void*)pool,count,(unsigned long long)p.live);
  }
- if(result==VK_SUCCESS){void*stack[16];auto n=backtrace(stack,16);std::fprintf(stderr,"STEAMVR_OWNER free-backtrace\n");backtrace_symbols_fd(stack,n,2);}
+ if(result==VK_SUCCESS){void*stack[16];auto n=backtrace(stack,16);std::fprintf(stderr,"STEAMVR_OBSERVER free-backtrace\n");backtrace_symbols_fd(stack,n,2);}
  return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL resetPool(VkDevice d,VkDescriptorPool pool,VkDescriptorPoolResetFlags flags){
@@ -238,6 +214,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo*c,const
  // SteamVR's client library creates an instance in Steam's web helper too.
  if(result==VK_SUCCESS&&processName()=="steamwebhelper"&&configured("overlay-texture-release.enabled")&&!overlayTextureRelease::install())
   std::fputs("STEAMWEBHELPER_OVERLAY_TEXTURE operation not recognized; repair inactive\n",stderr);
+ if(result==VK_SUCCESS)repairRoomSetup();
  if(result==VK_SUCCESS){std::lock_guard<std::mutex>lock(mutex);instances[key(*out)]={*out,next};}return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCreateInfo*c,const VkAllocationCallbacks*a,VkDevice*out){

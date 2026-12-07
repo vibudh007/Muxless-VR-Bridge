@@ -4,6 +4,7 @@
 // Only process memory is patched, once before the first renderer is initialized.
 #include <algorithm>
 #include <atomic>
+#include <string>
 #include <string_view>
 #include <cstring>
 #include <link.h>
@@ -17,6 +18,10 @@
 namespace nativeUpload {
 using Upload=void(*)(void*,VkBuffer,uint64_t,uint64_t,const void*,uint32_t);
 inline std::atomic<Upload> original{nullptr};
+// Read from the matched uploader before `original` is published: the
+// renderer's {mapped, buffer, memory, used} tuple and the ring's size bound.
+inline uintptr_t slotOffset=0;
+inline uint64_t limit=0;
 inline std::mutex mutex;
 inline std::unordered_map<uintptr_t,std::weak_ptr<TransferRing>> renderers;
 inline void upload(void*renderer,VkBuffer dst,uint64_t offset,uint64_t size,const void*data,uint32_t usage){
@@ -24,8 +29,8 @@ inline void upload(void*renderer,VkBuffer dst,uint64_t offset,uint64_t size,cons
  // Ordinary uploads keep their original path with only a cursor/bounds check.
  // No registry lookup, allocation, syscall or mutex on the nonoverflow path.
  if(!size||(size<=65535&&size%4==0)){next(renderer,dst,offset,size,data,usage);return;}
- uint64_t used;std::memcpy(&used,static_cast<unsigned char*>(renderer)+0x460,sizeof(used));
- if(used<TransferRing::capacity&&size<TransferRing::capacity-used){next(renderer,dst,offset,size,data,usage);return;}
+ uint64_t used;std::memcpy(&used,static_cast<unsigned char*>(renderer)+slotOffset+offsetof(TransferRing::Fields,used),sizeof(used));
+ if(used<limit&&size<limit-used){next(renderer,dst,offset,size,data,usage);return;}
  std::shared_ptr<TransferRing>ring;
  {std::lock_guard<std::mutex>g(mutex);auto i=renderers.find(reinterpret_cast<uintptr_t>(renderer));if(i!=renderers.end())ring=i->second.lock();}
  if(!ring){next(renderer,dst,offset,size,data,usage);return;}
@@ -35,8 +40,8 @@ inline void upload(void*renderer,VkBuffer dst,uint64_t offset,uint64_t size,cons
  // Split only such oversized uploads; preserve byte offsets and alignment.
  auto*source=static_cast<const unsigned char*>(data);
  while(size){
-  auto part=std::min(size,TransferRing::capacity-4);
-  {auto scope=ring->spill(reinterpret_cast<uintptr_t>(renderer)+0x448,part);
+  auto part=std::min(size,limit-4);
+  {auto scope=ring->spill(reinterpret_cast<uintptr_t>(renderer)+slotOffset,part);
    next(renderer,dst,offset,part,source,usage);}
   size-=part;offset+=part;source+=part;
  }
@@ -51,17 +56,18 @@ inline bool install(){
 #if defined(__x86_64__)
   static constexpr std::string_view entryBytes{
    "\x55\x4d\x89\xc3\x48\x89\xe5\x41\x57\x45\x89\xcf\x41\x56",14};
-  // Match the ABI, cursor and primary allocation layout before detouring.
-  static constexpr std::string_view cursorBound{
-   "\x48\x8b\xbb\x60\x04\x00\x00\x4a\x8d\x04\x27\x48\x3d\xff\xff\xff\x0f",17};
-  static constexpr std::string_view mappedAddress{"\x48\x03\xbb\x48\x04\x00\x00",7};
-  static constexpr std::string_view stagingBuffer{"\x48\x8b\xb3\x50\x04\x00\x00",7};
-  static constexpr std::string_view cursorAdvance{"\x4c\x01\xa3\x60\x04\x00\x00",7};
-
-  uintptr_t entry=0;
+  // Match the ABI and the allocator's use of its tuple before detouring:
+  //   mov rdi,[rbx+used]; lea rax,[rdi+r12]; cmp rax,bound  (bound = size-1)
+  //   add rdi,[rbx+mapped]; mov rsi,[rbx+buffer]; add [rbx+used],r12
+  // The tuple's offset and bound come from these instructions; the other
+  // offsets must agree with the tuple layout.
+  static constexpr std::string_view cursorBound{"\x4a\x8d\x04\x27\x48\x3d",6};
+  struct Match {uintptr_t entry=0,slot=0;uint64_t limit=0;} found;
   dl_iterate_phdr([](dl_phdr_info*info,size_t,void*raw){
    if(info->dlpi_name&&*info->dlpi_name)return 0;
-   auto&result=*static_cast<uintptr_t*>(raw);
+   auto&result=*static_cast<Match*>(raw);
+   const auto disp=[](const char*at){int32_t v;std::memcpy(&v,at,4);return v;};
+   const auto instruction=[](const char*opcode,int32_t offset){std::string bytes(opcode,3);bytes.append(reinterpret_cast<const char*>(&offset),4);return bytes;};
    for(unsigned i=0;i<info->dlpi_phnum;++i){
     const auto&segment=info->dlpi_phdr[i];
     if(segment.p_type!=PT_LOAD||(segment.p_flags&(PF_X|PF_R))!=(PF_X|PF_R))continue;
@@ -73,21 +79,26 @@ inline bool install(){
     while((match=std::search(match,end,entryBytes.begin(),entryBytes.end()))!=end){
      if(size_t(end-match)<inspectedBytes)break;
      const std::string_view body(match,inspectedBytes);
-     auto cursor=body.find(cursorBound);
-     auto address=body.find(mappedAddress);
-     auto buffer=body.find(stagingBuffer);
-     auto advance=body.find(cursorAdvance);
-     if(cursor!=body.npos&&address!=body.npos&&buffer!=body.npos&&advance!=body.npos&&
-        cursor<address&&address<buffer&&buffer<advance){
-      if(result){result=0;return 1;}
-      result=reinterpret_cast<uintptr_t>(match);
+     auto bound=body.find(cursorBound);
+     if(bound>=7&&bound+10<=body.size()&&body.substr(bound-7,3)=="\x48\x8b\xbb"){
+      const auto used=disp(match+bound-4),limit=disp(match+bound+6);
+      const auto slot=used-int32_t(offsetof(TransferRing::Fields,used));
+      auto address=body.find(instruction("\x48\x03\xbb",slot+int32_t(offsetof(TransferRing::Fields,mapped))));
+      auto buffer=body.find(instruction("\x48\x8b\xb3",slot+int32_t(offsetof(TransferRing::Fields,buffer))));
+      auto advance=body.find(instruction("\x4c\x01\xa3",used));
+      if(slot>0&&limit>4&&address!=body.npos&&buffer!=body.npos&&advance!=body.npos&&
+         bound<address&&address<buffer&&buffer<advance){
+       if(result.entry){result={};return 1;}
+       result={reinterpret_cast<uintptr_t>(match),uintptr_t(slot),uint64_t(limit)+1};
+      }
      }
      ++match;
     }
    }
    return 1;
-  },&entry);
-  if(!entry)return false;
+  },&found);
+  if(!found.entry)return false;
+  const auto entry=found.entry;slotOffset=found.slot;limit=found.limit;
  long page=sysconf(_SC_PAGESIZE);if(page<=0)return false;
   auto*trampoline=static_cast<unsigned char*>(mmap(nullptr,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));if(trampoline==MAP_FAILED)return false;
   std::memcpy(trampoline,entryBytes.data(),entryBytes.size());jump(trampoline+14,entry+14);
@@ -109,6 +120,6 @@ inline bool install(){
 #endif
  }();return ready;
 }
-inline void track(uintptr_t slot,const std::shared_ptr<TransferRing>&ring){std::lock_guard<std::mutex>g(mutex);renderers[slot-0x448]=ring;}
+inline void track(uintptr_t slot,const std::shared_ptr<TransferRing>&ring){std::lock_guard<std::mutex>g(mutex);renderers[slot-slotOffset]=ring;}
 inline void forget(const std::shared_ptr<TransferRing>&ring){std::lock_guard<std::mutex>g(mutex);for(auto i=renderers.begin();i!=renderers.end();)if(i->second.expired()||i->second.lock()==ring)i=renderers.erase(i);else ++i;}
 }

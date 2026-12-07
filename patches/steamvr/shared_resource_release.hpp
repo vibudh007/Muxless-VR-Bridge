@@ -53,7 +53,8 @@ inline bool install() {
     static const bool installed = [] {
 #if defined(__x86_64__)
         // Match the native null checks, virtual call, and type switch.
-        // Match its owning entry cleanup separately, including the target.
+        // Match its owning entry cleanup separately; its call (displacement
+        // zeroed below, differs between builds) must land on that body.
         constexpr std::string_view release{
             "\x55\x48\x89\xe5\x53\x48\x89\xfb\x48\x83\xec\x08"
             "\x48\x8b\x3f\x48\x85\xff\x74\x3c\x48\x83\x7b\x08\x00\x74\x35"
@@ -61,9 +62,10 @@ inline bool install() {
             "\x83\xf8\x01\x74\x50\x48\x8d\x3d", 51};
         constexpr std::string_view owner{
             "\x55\x48\x89\xe5\x53\x48\x89\xfb\x48\x8d\x7f\x10\x48\x83\xec\x08"
-            "\xe8\xcb\xfa\xff\xff\x48\x8b\xb3\x80\x00\x00\x00"
+            "\xe8\x00\x00\x00\x00\x48\x8b\xb3\x80\x00\x00\x00"
             "\x48\x8d\x7b\x70", 32};
         static_assert(release.size() >= 33);
+        constexpr size_t callDisplacement = 17;
         constexpr size_t dispatchOffset = 27;
         constexpr size_t dispatchSize = 6;
         struct Search {
@@ -89,21 +91,26 @@ inline bool install() {
             if (!code.begin || !relro.begin) return 1;
             const auto* begin = reinterpret_cast<const char*>(code.begin);
             const auto* end = reinterpret_cast<const char*>(code.end);
-            const auto find = [&](std::string_view bytes) -> const char* {
-                const auto* first = std::search(begin, end, bytes.begin(), bytes.end());
-                if (first == end || std::search(first + 1, end, bytes.begin(), bytes.end()) != end)
-                    return nullptr;
-                return first;
-            };
-            const auto* body = find(match.release);
-            const auto* caller = find(match.owner);
-            if (!body || !caller) return 1;
-            int32_t displacement;
-            std::memcpy(&displacement, caller + 17, sizeof(displacement));
-            if (caller + 21 + displacement != body) return 1;
+            const std::string_view text(begin, end - begin);
+            const auto body = text.find(match.release);
+            if (body == text.npos || text.find(match.release, body + 1) != text.npos) return 1;
+            // The one owner cleanup that calls this body.
+            const auto head = match.owner.substr(0, callDisplacement);
+            const auto tail = match.owner.substr(callDisplacement + 4);
+            const char* caller = nullptr;
+            for (auto at = text.find(head); at != text.npos; at = text.find(head, at + 1)) {
+                if (at + match.owner.size() > text.size() ||
+                    text.substr(at + callDisplacement + 4, tail.size()) != tail) continue;
+                int32_t displacement;
+                std::memcpy(&displacement, begin + at + callDisplacement, sizeof(displacement));
+                if (at + callDisplacement + 4 + displacement != body) continue;
+                if (caller) return 1;
+                caller = begin + at;
+            }
+            if (!caller) return 1;
             compositorCode = code;
             compositorRelro = relro;
-            match.dispatch = reinterpret_cast<uintptr_t>(body + dispatchOffset);
+            match.dispatch = reinterpret_cast<uintptr_t>(begin + body + dispatchOffset);
             return 1;
         }, &search);
 

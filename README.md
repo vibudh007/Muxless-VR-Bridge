@@ -39,7 +39,7 @@ The `wmr-gpu-bridge` filename and installation receipt paths remain stable for c
 
 ## SteamVR patches
 
-The AppImage bundles six repairs. A separate patch layer carries four for the SteamVR compositor and one for Steam's web helper. An inert SteamVR driver loaded by `vrserver` carries the sixth. New repairs start enabled. Updates preserve existing selections.
+The AppImage bundles eight repairs. A separate patch layer carries four for the SteamVR compositor, one for Steam's web helper and one for Room Setup. An inert SteamVR driver loaded by `vrserver` carries the other two. All of them run in memory; none edits a SteamVR file. New repairs start enabled. Updates preserve existing selections.
 
 ### 1 — Descriptor cache ownership
 
@@ -51,7 +51,7 @@ The AppImage bundles six repairs. A separate patch layer carries four for the St
 
 **Problem:** Some SteamVR shaders use a pipeline layout with an incompatible uniform-buffer access. On the tested graphics stack, it can crash the compositor soon after the first frame or when displaying overlays.
 
-**Repair:** The patch recognizes that specific shader and incompatible layout, then adapts the shader during pipeline construction. It does not rewrite unrelated shaders or run a shader-repair pass on every frame.
+**Repair:** The patch recognizes the affected shader by its structure and the incompatible layout, then adapts the shader during pipeline construction. It does not rewrite unrelated shaders or run a shader-repair pass on every frame.
 
 ### 3 — Upload staging retirement
 
@@ -75,9 +75,21 @@ Guards the recognized compositor cleanup routine against dispatch through a stal
 
 **Repair:** Steam's web helper loads the patch layer through SteamVR's client library. When the four affected instructions match exactly, the patch clears the pointer as each texture is freed. Steam then creates a new texture when it needs one. It needs Steam started with `wmr-gpu-bridge --steam`. See [patch applicability](patches/steamvr/README.md#011--vr-overlay-texture-release).
 
+### 7 — Room Setup exit
+
+**Problem:** After Room Setup saves calibration, it kills its own process instead of quitting, so Unity and SteamVR's client never shut down normally.
+
+**Repair:** The patch layer loads in Room Setup, which uses Vulkan. Once Room Setup's scripts are loaded, the patch finds the exit method by name and signature. Before the method first runs, the patch makes it call Unity's normal quit, so Unity and SteamVR shut down cleanly. It applies only to Room Setup and only when the method is exactly the stock code. See [patch applicability](patches/steamvr/README.md#003a--room-setup-exit).
+
+### 8 — PipeWire audio metadata
+
+**Problem:** Clearing the default audio output in PipeWire sends `vrserver` an empty value, and `vrserver` aborts.
+
+**Repair:** The inert driver from patch 5 adds a check for the empty value when the handler's instructions and unwind data match exactly. See [patch applicability](patches/steamvr/README.md#012--pipewire-audio-metadata).
+
 ### Supported builds and safeguards
 
-The Vulkan repairs activate in the SteamVR compositor according to your selections. Descriptor repair follows Vulkan pool operations. Shader and staging repairs check the specific shader, allocator or uploader they are about to use. The standalone executable repairs verify their target instructions and metadata before writing. Oasis discovery checks for the installed driver and requires no version.
+The Vulkan repairs activate in the SteamVR compositor according to your selections. Descriptor repair follows Vulkan pool operations. Shader and staging repairs check the shader structure, allocator or uploader they are about to use. The standalone executable repairs locate their target from the file's own instructions and metadata before writing. No repair is pinned to a SteamVR version; each one stays inactive when its target no longer matches exactly. Oasis discovery checks for the installed driver and requires no version.
 
 See [patch applicability](patches/steamvr/README.md) for details.
 
@@ -97,7 +109,7 @@ Toggle one patch using its number. For example, toggle descriptor cache ownershi
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches 1
 ```
 
-Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` for shared resource release, `5` for camera status reply, or `6` for VR overlay texture release. To toggle the entire set:
+Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` for shared resource release, `5` for camera status reply, `6` for VR overlay texture release, `7` for Room Setup exit, or `8` for PipeWire audio metadata. To toggle the entire set:
 
 ```sh
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches all
@@ -105,7 +117,7 @@ Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` 
 
 `all` disables every patch if all are selected; otherwise it enables every patch. **Restart SteamVR after changing a selection** (restart Steam as well for `6`). These switches do not restart it automatically. No argument displays the same help as `help`; the installed `~/.local/bin/wmr-gpu-bridge` launcher accepts these options too. Older `SVR-001`-style IDs and the single-dash `-toggle-patches` spelling remain supported.
 
-The separate [Room Setup exit repair](patches/steamvr/README.md#003a--room-setup-exit) is available as `--room-setup-fix apply`. Close SteamVR before applying or restoring it.
+Earlier releases applied Room Setup exit and PipeWire audio metadata as file edits. To undo such an edit, close SteamVR and run `--room-setup-fix restore` or `--pipewire-audio-fix restore`; `status` reports the file's state. See [files edited by earlier releases](patches/steamvr/README.md#files-edited-by-earlier-releases).
 
 ## Check an installation
 

@@ -38,7 +38,7 @@ static void activate(const fs::path& root,const gpuLaunch::Plan&gpu) {
     auto config=root.parent_path()/"patches";
     setenv("MUXLESS_STEAMVR_PATCH_CONFIG",config.c_str(),1);
     bool enabled=false;
-    for(auto name:{"descriptor-arena","shader-compat","transfer-ring","shared-resource-release","overlay-texture-release"}){
+    for(auto name:{"descriptor-arena","shader-compat","transfer-ring","shared-resource-release","overlay-texture-release","room-setup-exit"}){
         std::ifstream file(config/(std::string(name)+".enabled"));std::string value;
         std::getline(file,value);enabled|=value=="1";
     }
@@ -86,7 +86,7 @@ static void startLog(char**command) {
 }
 int main(int argc,char**argv){try{
     if(argc<2||!strcmp(argv[1],"--help")){
-        std::puts("Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nUsage: wmr-gpu-bridge --steam [ARG...]\n       wmr-gpu-bridge --command COMMAND [ARG...]\n       wmr-gpu-bridge COMMAND [ARG...]\n       wmr-gpu-bridge --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]\n       wmr-gpu-bridge --steamvr-tuning\n       wmr-gpu-bridge --room-setup-fix [status | apply | restore]\n       wmr-gpu-bridge --pipewire-audio-fix [status | apply | restore]\n       wmr-gpu-bridge --doctor|--verify|--logs|--uninstall\nSteamVR launch option: /absolute/path/to/wmr-gpu-bridge %command%");return argc<2?2:0;
+        std::puts("Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nUsage: wmr-gpu-bridge --steam [ARG...]\n       wmr-gpu-bridge --command COMMAND [ARG...]\n       wmr-gpu-bridge COMMAND [ARG...]\n       wmr-gpu-bridge --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]\n       wmr-gpu-bridge --steamvr-tuning\n       wmr-gpu-bridge --room-setup-fix [status | restore]\n       wmr-gpu-bridge --pipewire-audio-fix [status | restore]\n       wmr-gpu-bridge --doctor|--verify|--logs|--uninstall\nSteamVR launch option: /absolute/path/to/wmr-gpu-bridge %command%");return argc<2?2:0;
     }
     if(!strcmp(argv[1],"--version")){std::puts(MUXLESS_VR_BRIDGE_VERSION);return 0;}
     auto root=installation();

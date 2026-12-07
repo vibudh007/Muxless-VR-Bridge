@@ -48,7 +48,7 @@ cxx=${CXX:-c++}
     src/layer.cpp src/transport.cpp src/virtual-display.cpp src/headset.cpp \
     src/output-audit.cpp "${desktop_sources[@]}" "${objects[@]}" "${libraries[@]}" -ldl "${filesystem[@]}" \
     -o "$out/libmuxless_vr_bridge.so"
-"$cxx" "${flags[@]}" "${shared[@]}" patches/steamvr/layer.cpp -pthread -Wl,-z,nodelete \
+"$cxx" "${flags[@]}" "${shared[@]}" patches/steamvr/layer.cpp -pthread -ldl -Wl,-z,nodelete \
     -o "$out/libsteamvr_runtime_patches.so"
 "$cxx" "${flags[@]}" "${shared[@]}" -fno-rtti -fno-exceptions -Wl,--as-needed \
     patches/steamvr/vrserver_driver.cpp -pthread -o "$out/driver_muxless_steamvr_patches.so"

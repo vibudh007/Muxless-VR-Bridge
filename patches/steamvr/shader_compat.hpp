@@ -1,60 +1,87 @@
 #pragma once
-// Guarded compatibility path for the inspected SteamVR shader and invalid
-// pipeline layout. No vendor shader files are changed. Other shaders and valid
-// layouts pass through. The exact stock SteamVR 2.19.1 shader was inspected and
-// validated locally.
-static uint64_t diagnosticShaderHash(const void *data, size_t bytes) {
-  auto *p = (const unsigned char *)data;
-  uint64_t hash = 14695981039346656037ull;
-  for (size_t i = 0; i < bytes; i++) {
-    hash = (hash ^ p[i]) * 1099511628211ull;
-  }
-  return hash;
-}
+// Guarded compatibility path for a vertex shader that reads its output layer
+// from a uniform buffer the pipeline layout does not provide. No vendor shader
+// files are changed. Other shaders and valid layouts pass through.
+//
+// Recognized structurally, not by version: a vertex shader that stores to the
+// BuiltIn Layer output a 32-bit integer loaded through one access chain into a
+// Uniform variable at set 0, binding 0, which nothing else references. The
+// variant writes layer 0 instead. Pipelines whose layout does provide that
+// vertex uniform keep the original module.
 static bool diagnosticUnlitVariant(const VkShaderModuleCreateInfo *ci,
                                    std::vector<uint32_t> &words) {
-  // Exact content fingerprint, followed by structural guards. Fail closed on
-  // updates.
-  if (ci->codeSize != 1588 ||
-      diagnosticShaderHash(ci->pCode, ci->codeSize) != 0x6390e7ebbbf65c18ull)
+  enum : uint32_t { Source = 3, Name = 5, MemberName = 6, String = 7, Line = 8,
+                    EntryPoint = 15, TypeInt = 21, Constant = 43, Function = 54,
+                    Variable = 59, Load = 61, Store = 62, AccessChain = 65,
+                    Decorate = 71, MemberDecorate = 72, CopyObject = 83 };
+  if (ci->codeSize % 4 || ci->codeSize < 20 || ci->pCode[0] != 0x07230203)
     return false;
-  words.assign(ci->pCode, ci->pCode + ci->codeSize / 4);
-  size_t function = 0, load = 0;
-  uint32_t type = 0;
-  bool layer = false, uboBinding = false, uboSet = false, accessChain = false,
-       store = false;
-  for (size_t pos = 5; pos < words.size();) {
-    uint32_t count = words[pos] >> 16, op = words[pos] & 65535;
-    if (!count || pos + count > words.size())
+  const uint32_t *code = ci->pCode;
+  const size_t size = ci->codeSize / 4, bound = code[3];
+  std::vector<uint8_t> layer(bound), binding0(bound), set0(bound), uniform(bound),
+      int32(bound);
+  std::vector<size_t> loads(bound), chains(bound);
+  size_t function = 0, store = 0;
+  bool vertex = false;
+  const auto id = [&](uint32_t value) { return value < bound; };
+  for (size_t pos = 5; pos < size;) {
+    const uint32_t count = code[pos] >> 16, op = code[pos] & 0xffff;
+    if (!count || pos + count > size)
       return false;
-    if (op == 71 && count == 4) {
-      layer |=
-          words[pos + 1] == 71 && words[pos + 2] == 11 && words[pos + 3] == 9;
-      uboBinding |=
-          words[pos + 1] == 49 && words[pos + 2] == 33 && words[pos + 3] == 0;
-      uboSet |=
-          words[pos + 1] == 49 && words[pos + 2] == 34 && words[pos + 3] == 0;
+    const uint32_t *w = code + pos;
+    if (op == EntryPoint && count > 1 && w[1] == 0) // Vertex
+      vertex = true;
+    if (op == Decorate && count == 4 && id(w[1])) {
+      layer[w[1]] |= w[2] == 11 && w[3] == 9; // BuiltIn Layer
+      binding0[w[1]] |= w[2] == 33 && w[3] == 0;
+      set0[w[1]] |= w[2] == 34 && w[3] == 0;
     }
-    if (op == 65 && count == 5 && words[pos + 2] == 107 && words[pos + 3] == 49)
-      accessChain = true;
-    if (op == 61 && count == 4 && words[pos + 2] == 108 &&
-        words[pos + 3] == 107) {
-      load = pos;
-      type = words[pos + 1];
+    if (op == TypeInt && count == 4 && id(w[1]))
+      int32[w[1]] = w[2] == 32;
+    if (op == Variable && count >= 4 && id(w[2]))
+      uniform[w[2]] = w[3] == 2; // StorageClass Uniform
+    if (op == Load && count == 4 && id(w[2]))
+      loads[w[2]] = pos;
+    if (op == AccessChain && count >= 5 && id(w[2]))
+      chains[w[2]] = pos;
+    if (op == Store && count == 3 && id(w[1]) && layer[w[1]]) {
+      if (store)
+        return false;
+      store = pos;
     }
-    if (op == 62 && count == 3 && words[pos + 1] == 71 && words[pos + 2] == 108)
-      store = true;
-    if (op == 54 && !function)
+    if (op == Function && !function)
       function = pos;
     pos += count;
   }
-  if (!layer || !uboBinding || !uboSet || !accessChain || !store || !function ||
-      !load || words[3] != 145)
+  if (!vertex || !store || !function || !id(code[store + 2]))
     return false;
-  uint32_t zero = words[3]++;
-  words[load] = (4u << 16) | 83;
+  const size_t load = loads[code[store + 2]];
+  if (!load || !id(code[load + 1]) || !int32[code[load + 1]] || !id(code[load + 3]))
+    return false;
+  const size_t chain = chains[code[load + 3]];
+  if (!chain)
+    return false;
+  const uint32_t buffer = code[chain + 3];
+  if (!id(buffer) || !uniform[buffer] || !binding0[buffer] || !set0[buffer])
+    return false;
+  // The buffer and the chain must have no other use. Literal words that
+  // happen to equal an ID only make this stricter.
+  size_t uses = 0;
+  for (size_t pos = 5; pos < size; pos += code[pos] >> 16) {
+    const uint32_t count = code[pos] >> 16, op = code[pos] & 0xffff;
+    if (op == Source || op == Name || op == MemberName || op == String || op == Line ||
+        op == EntryPoint || op == Decorate || op == MemberDecorate)
+      continue;
+    for (uint32_t i = 1; i < count; i++)
+      uses += code[pos + i] == buffer || code[pos + i] == code[chain + 2];
+  }
+  if (uses != 4) // Each defined once, the buffer chained once, the chain loaded once.
+    return false;
+  words.assign(code, code + size);
+  const uint32_t zero = words[3]++;
+  words[load] = (4u << 16) | CopyObject;
   words[load + 3] = zero;
-  words.insert(words.begin() + function, {(4u << 16) | 43, type, zero, 0});
+  words.insert(words.begin() + function, {(4u << 16) | Constant, code[load + 1], zero, 0});
   return true;
 }
 

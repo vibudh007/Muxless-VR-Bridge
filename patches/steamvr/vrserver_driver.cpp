@@ -15,6 +15,7 @@
 // Built without RTTI or exceptions and with only C library calls, so it has no
 // C++ runtime dependency inside the Steam Linux Runtime container.
 #include "camera_status.hpp"
+#include "pipewire_metadata.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,10 +67,13 @@ void applyRepairs() {
     const char *config = getenv("MUXLESS_STEAMVR_PATCH_CONFIG");
     const char *disabled = getenv("DISABLE_MUXLESS_STEAMVR_PATCHES");
     if (!config || !*config || (disabled && !std::strcmp(disabled, "1")) || !inVrserver()) return;
-    const char *state = selected(config, "camera-status.enabled")
-                            ? steamvrCameraStatus::describe(steamvrCameraStatus::install())
+    const char *camera = selected(config, "camera-status.enabled")
+                             ? steamvrCameraStatus::describe(steamvrCameraStatus::install())
+                             : "not-selected";
+    const char *audio = selected(config, "pipewire-audio.enabled")
+                            ? steamvrPipewire::describe(steamvrPipewire::install())
                             : "not-selected";
-    std::fprintf(stderr, "STEAMVR_PATCHES vrserver camera_status=%s\n", state);
+    std::fprintf(stderr, "STEAMVR_PATCHES vrserver camera_status=%s pipewire_audio=%s\n", camera, audio);
 }
 
 } // namespace

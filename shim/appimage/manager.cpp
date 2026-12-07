@@ -323,84 +323,56 @@ static void replaceRepairFile(const fs::path& path, const std::string& before, c
  close(fd);
 }
 
-struct RepairSpan {
- size_t offset;
- std::string_view stock, repaired;
-};
+// Earlier releases edited these files; both repairs now run in memory as
+// patches 7 and 8. These commands report and undo such an edit. Each repair
+// finds its bytes from the file's own structure; see its header.
 struct SteamVRFileRepair {
  const char *command, *description, *relativePath;
- std::initializer_list<RepairSpan> spans;
+ steamvrFile::Spans (*locate)(std::string_view);
 };
 static constexpr SteamVRFileRepair roomSetupRepair{
  "--room-setup-fix", "Room Setup assembly",
- "tools/steamvr_room_setup/linux64/steamvr_room_setup_Data/Managed/Assembly-CSharp.dll",
- {{steamvrRoomSetup::quitMethodOffset, steamvrRoomSetup::stockQuit, steamvrRoomSetup::repairedQuit}}
-};
+ "tools/steamvr_room_setup/linux64/steamvr_room_setup_Data/Managed/Assembly-CSharp.dll", steamvrRoomSetup::locate};
 static constexpr SteamVRFileRepair pipewireAudioRepair{
- "--pipewire-audio-fix", "PipeWire audio metadata handler", "bin/linux64/vrserver",
- {{steamvrPipewire::callbackOffset, steamvrPipewire::stockCallback, steamvrPipewire::repairedCallback},
-  {steamvrPipewire::unwindRangeOffset, steamvrPipewire::stockUnwindRange, steamvrPipewire::repairedUnwindRange}}
-};
+ "--pipewire-audio-fix", "PipeWire audio metadata handler", "bin/linux64/vrserver", steamvrPipewire::locate};
 
-static bool repairLayoutMatches(const SteamVRFileRepair& repair, std::string_view bytes) {
- if (&repair == &pipewireAudioRepair)
-  return bytes.substr(0, 6) == std::string_view("\x7f" "ELF\x02\x01", 6);
- if (bytes.substr(0, 2) != "MZ") return false;
- using namespace steamvrRoomSetup;
- const auto matches = [&](size_t offset, size_t size, std::string_view expected) {
-  return offset <= bytes.size() && size <= bytes.size() - offset &&
-         picosha2::hash256_hex_string(std::string(bytes.substr(offset, size))) == expected;
- };
- return matches(tokenTableOffset, tokenTableSize, tokenTableSha256) &&
-        matches(stringTableOffset, stringTableSize, stringTableSha256);
-}
-
-static bool repairSpansMatch(const SteamVRFileRepair& repair, std::string_view bytes, bool repaired) {
- return std::all_of(repair.spans.begin(), repair.spans.end(), [&](const RepairSpan& span) {
-  const auto expected = repaired ? span.repaired : span.stock;
-  return span.offset <= bytes.size() && bytes.substr(span.offset, expected.size()) == expected;
+// Whether every located span holds its repaired (or stock) bytes.
+static bool repairState(const steamvrFile::Spans& spans, std::string_view bytes, bool repaired) {
+ return !spans.empty() && std::all_of(spans.begin(), spans.end(), [&](const steamvrFile::Span& span) {
+  return bytes.substr(span.offset, span.stock.size()) == (repaired ? span.repaired : span.stock);
  });
 }
 
 static json repairSteamVRFile(const SteamVRFileRepair& repair, const std::string& action) {
- const bool apply = action == "apply", restore = action == "restore";
- if (!apply && !restore && action != "status")
-  throw std::runtime_error(std::string("Usage: ") + repair.command + " [status | apply | restore]");
+ const bool restore = action == "restore";
+ if (!restore && action != "status")
+  throw std::runtime_error(std::string("Usage: ") + repair.command + " [status | restore]; the repair itself is a SteamVR patch (--toggle-patches)");
  const auto runtime = discover().steamvr;
  if (runtime.empty()) throw std::runtime_error("SteamVR installation not found");
  const auto path = runtime / repair.relativePath;
  std::optional<ManagerLock> lock;
- if (apply || restore) {
+ if (restore) {
   lock.emplace();
   for (const char* name : {"vrstartup", "vrmonitor", "vrserver", "vrcompositor", "vrroomsetup", "steamvr_room_setup"})
-   if (!processes(name).empty()) throw std::runtime_error("Close Room Setup and SteamVR before changing this repair");
+   if (!processes(name).empty()) throw std::runtime_error("Close Room Setup and SteamVR before restoring this file");
  }
- const auto properties = fs::symlink_status(path);
- if (!fs::is_regular_file(properties))
+ if (!fs::is_regular_file(fs::symlink_status(path)))
   throw std::runtime_error(std::string("Missing or unsupported ") + repair.description + ": " + path.string());
  const auto before = read(path);
- const auto hash = picosha2::hash256_hex_string(before);
- const bool compatible = repairLayoutMatches(repair, before);
- const bool stock = compatible && repairSpansMatch(repair, before, false);
- const bool repaired = compatible && repairSpansMatch(repair, before, true);
- if (action == "status")
-  return {{"state", stock ? "stock" : repaired ? "repaired" : "unsupported"}, {"path", path.string()}, {"sha256", hash}};
- if (!stock && !repaired)
-  throw std::runtime_error(std::string("Unsupported ") + repair.description + " instructions or metadata at " + path.string());
- if ((apply && repaired) || (restore && stock))
-  return {{"state", apply ? "repaired" : "stock"}, {"path", path.string()}, {"changed", false}, {"sha256", hash}};
+ const auto spans = repair.locate(before);
+ const bool stock = repairState(spans, before, false), edited = repairState(spans, before, true);
+ json result{{"path", path.string()}, {"state", stock ? "stock" : edited ? "edited by an earlier release" : "unrecognized"},
+             {"sha256", picosha2::hash256_hex_string(before)}};
+ if (!restore || !edited) return result;
  auto after = before;
- for (const auto& span : repair.spans) {
-  const auto source = apply ? span.stock : span.repaired;
-  const auto target = apply ? span.repaired : span.stock;
-  if (before.compare(span.offset, source.size(), source) != 0)
-   throw std::runtime_error(std::string(repair.description) + " did not match the expected bytes");
-  after.replace(span.offset, source.size(), target);
- }
- if (!repairLayoutMatches(repair, after) || !repairSpansMatch(repair, after, apply))
-  throw std::runtime_error("SteamVR repair output did not match the expected instructions or metadata");
+ for (const auto& span : spans) after.replace(span.offset, span.stock.size(), span.stock);
+ if (!repairState(repair.locate(after), after, false))
+  throw std::runtime_error("Restored SteamVR file did not match the stock instructions or metadata");
  replaceRepairFile(path, before, after);
- return {{"state", apply ? "repaired" : "stock"}, {"path", path.string()}, {"changed", true}, {"sha256", picosha2::hash256_hex_string(after)}};
+ result["state"] = "stock";
+ result["changed"] = true;
+ result["sha256"] = picosha2::hash256_hex_string(after);
+ return result;
 }
 
 
@@ -469,14 +441,16 @@ static const Patch patches[]={
  {"006","Upload staging retirement","transfer-ring.enabled","Retires completed uploads safely, preventing staging-buffer exhaustion and related compositor crashes."},
  {"009","Shared resource release","shared-resource-release.enabled","Guards recognized SteamVR shared-resource cleanup against stale virtual dispatch."},
  {"010","Camera status reply","camera-status.enabled","Prevents the vrserver crash when recentering, Room View or Room Setup query an inactive headset camera."},
- {"011","VR overlay texture release","overlay-texture-release.enabled","Prevents the Steam web helper crash (Steam restarting its window) after a game exits in VR."}
+ {"011","VR overlay texture release","overlay-texture-release.enabled","Prevents the Steam web helper crash (Steam restarting its window) after a game exits in VR."},
+ {"003A","Room Setup exit","room-setup-exit.enabled","Lets Room Setup shut down normally after saving calibration instead of killing its own process."},
+ {"012","PipeWire audio metadata","pipewire-audio.enabled","Prevents the vrserver crash when the default audio output is cleared."}
 };
 static fs::path patchDirectory(){return prefix()/"lib/wmr-gpu-bridge/patches";}
 static bool patchOn(const Patch&p){auto text=read(patchDirectory()/p.file);return text=="1\n"||text=="1";}
 static void patchHelp(){
  const char*rule="------------------------------------------------------------------------";
  std::cout<<rule<<"\nSteamVR patches (independent of the display bridge)\n"<<rule<<"\n\n"
-          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]\n\n"
+          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]\n\n"
           <<"Restart SteamVR to apply changes.\n\n";
  for(size_t i=0;i<sizeof(patches)/sizeof(patches[0]);++i){
   const auto&p=patches[i];
@@ -488,7 +462,7 @@ static void patchHelp(){
 }
 static json togglePatches(std::string target){
  if(target.rfind("SVR-",0)==0)target.erase(0,4);
- if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";else if(target=="5")target="010";else if(target=="6")target="011";
+ if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";else if(target=="5")target="010";else if(target=="6")target="011";else if(target=="7")target="003A";else if(target=="8")target="012";
  if(target!="all"&&std::none_of(std::begin(patches),std::end(patches),[&](const Patch&p){return target==p.id;}))throw std::runtime_error("Unknown patch ID; use --toggle-patches help");
  ManagerLock lock;auto receiptFile=state()/"install-receipt.json";auto receipt=readJson(receiptFile);
  if(!receipt.contains("files"))throw std::runtime_error("Install the AppImage before changing patches");
@@ -705,7 +679,7 @@ int main(int argc,char**argv){try{
   }
  }
  if(operation=="--version"){std::cout<<MUXLESS_VR_BRIDGE_VERSION<<"\n";return 0;}
- if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]\n          --steamvr-tuning\n          --room-setup-fix [status | apply | restore]\n          --pipewire-audio-fix [status | apply | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
+ if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]\n          --steamvr-tuning\n          --room-setup-fix [status | restore]\n          --pipewire-audio-fix [status | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
  if(operation=="--toggle-patches"){
   if(target=="help"){patchHelp();return 0;}print(togglePatches(target),machine);return 0;
  }
