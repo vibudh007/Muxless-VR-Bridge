@@ -20,13 +20,10 @@
 // Self-bypass: it acts only on an exact, unique match of the stock handler.
 // When SteamVR changes or fixes the handler, nothing matches and the repair
 // reports "not-found" and stays inert. It is not tied to a SteamVR version.
-#include <cstdint>
-#include <cstring>
+#include "code_patch.hpp"
 #include <elf.h>
 #include <link.h>
 #include <string_view>
-#include <sys/mman.h>
-#include <unistd.h>
 
 namespace steamvrCameraStatus {
 
@@ -51,7 +48,7 @@ inline constexpr std::string_view repaired{
     "\x5d\xc3", 66};
 static_assert(stock.size() == repaired.size(), "The repair must replace the handler in place");
 
-enum class Result { applied, alreadyApplied, notFound, ambiguous, protectFailed };
+enum class Result { applied, alreadyApplied, notFound, ambiguous, writeFailed };
 
 inline const char *describe(Result result) {
     switch (result) {
@@ -59,7 +56,7 @@ inline const char *describe(Result result) {
     case Result::alreadyApplied: return "already-applied";
     case Result::notFound: return "not-found (SteamVR handler changed or fixed; repair inactive)";
     case Result::ambiguous: return "ambiguous (several candidate handlers; repair inactive)";
-    case Result::protectFailed: return "memory-protection-failed (repair inactive)";
+    case Result::writeFailed: return "write-failed (repair inactive)";
     }
     return "unknown";
 }
@@ -102,18 +99,7 @@ inline Result install() {
     if (scan.stock.count + scan.repaired.count > 1) return Result::ambiguous;
     if (scan.repaired.count) return Result::alreadyApplied;
     if (!scan.stock.count) return Result::notFound;
-    const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-    const auto target = reinterpret_cast<uintptr_t>(scan.stock.at);
-    const auto first = target & ~(page - 1);
-    const auto size = ((target + repaired.size() + page - 1) & ~(page - 1)) - first;
-    auto *region = reinterpret_cast<void *>(first);
-    // Stay executable while writing: other vrserver threads may run code on
-    // these pages. Fall back to W^X only if the policy refuses RWX.
-    const bool executable = !mprotect(region, size, PROT_READ | PROT_WRITE | PROT_EXEC);
-    if (!executable && mprotect(region, size, PROT_READ | PROT_WRITE)) return Result::protectFailed;
-    std::memcpy(scan.stock.at, repaired.data(), repaired.size());
-    if (mprotect(region, size, PROT_READ | PROT_EXEC) && !executable) _exit(127); // Never leave code unexecutable.
-    return Result::applied;
+    return codePatch::write(scan.stock.at, repaired.data(), repaired.size()) ? Result::applied : Result::writeFailed;
 }
 
 } // namespace steamvrCameraStatus

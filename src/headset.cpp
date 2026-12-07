@@ -556,17 +556,24 @@ void HeadsetPresenter::Impl::flipped(uint32_t sequence, uint64_t timestamp) noex
 namespace {
 // This thread turns KMS events into the compositor's vblank fences, so
 // background CPU load must not delay it. It does little work per event, which
-// makes real-time round-robin safe; without that privilege, the strongest
-// permitted nice value.
+// makes real-time round-robin safe; without that privilege, nice -10 or the
+// strongest value RLIMIT_NICE permits (down to 20 - limit).
 void prioritizeEventThread() {
     pthread_setname_np(pthread_self(), "muxless-kms");
     const sched_param realtime{1};
-    const char *policy = "default";
-    if (!pthread_setschedparam(pthread_self(), SCHED_RR, &realtime))
-        policy = "SCHED_RR";
-    else if (!setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), -10))
-        policy = "nice -10";
-    std::fprintf(stderr, "wmr-v3: headset event thread scheduling=%s\n", policy);
+    if (!pthread_setschedparam(pthread_self(), SCHED_RR, &realtime)) {
+        std::fputs("wmr-v3: headset event thread scheduling=SCHED_RR\n", stderr);
+        return;
+    }
+    const auto thread = id_t(syscall(SYS_gettid));
+    int nice = -10;
+    if (setpriority(PRIO_PROCESS, thread, nice)) {
+        rlimit limit{};
+        nice = !getrlimit(RLIMIT_NICE, &limit) && limit.rlim_cur > 20 && limit.rlim_cur < 30 ? 20 - int(limit.rlim_cur) : 0;
+        if (nice && setpriority(PRIO_PROCESS, thread, nice))
+            nice = 0;
+    }
+    std::fprintf(stderr, "wmr-v3: headset event thread scheduling=nice %d\n", nice);
 }
 } // namespace
 
@@ -825,7 +832,12 @@ VkResult HeadsetPresenter::queueVblank(std::shared_ptr<DisplayEvent> event) {
     }
     const uint64_t first = timestamp + s.refreshNs - s.leadNs();
     const auto now = monotonicNs();
-    const uint64_t deadline = now < first ? first : first + ((now - first) / s.refreshNs + 1) * s.refreshNs;
+    uint64_t deadline = now < first ? first : first + ((now - first) / s.refreshNs + 1) * s.refreshNs;
+    // Each refresh signals once. A lead that shrank after this refresh's
+    // shifted vblank fired would otherwise schedule it again; the lead never
+    // exceeds half a refresh, so that is any deadline this close to the last.
+    if (deadline < s.latchedNs + s.refreshNs / 2)
+        deadline += s.refreshNs;
     try {
         const auto cookie = eventCookie();
         s.vblanks.emplace(cookie, Impl::VblankRequest{std::move(event), deadline});

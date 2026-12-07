@@ -1,14 +1,17 @@
 #pragma once
+// SVR-009: shared resource release.
+//
+// The compositor's shared-resource cleanup asks each resource for its type
+// through a virtual call, even when the resource was already destroyed, and
+// then crashes dispatching through the stale vtable. The repair replaces that
+// call with a guard that validates the vtable first. Unknown types take the
+// native "Unable to release resource of unknown type" path, which only logs.
 
-#include <algorithm>
+#include "code_patch.hpp"
 #include <atomic>
-#include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <link.h>
 #include <string_view>
-#include <sys/mman.h>
-#include <unistd.h>
 
 namespace sharedResourceRelease {
 
@@ -36,8 +39,18 @@ inline int resourceType(const void* resource) {
         compositorRelro.contains(table, typeSlot + sizeof(uintptr_t))) {
         uintptr_t getter;
         std::memcpy(&getter, reinterpret_cast<const void*>(table + typeSlot), sizeof(getter));
-        if (compositorCode.contains(getter, 1))
+        // A destroyed object's base vtable points at the C++ runtime's
+        // pure-virtual handler, outside the compositor's code.
+        if (compositorCode.contains(getter, 1)) {
+            // The resource classes return their type as a constant: mov eax,imm32; ret.
+            const auto* code = reinterpret_cast<const unsigned char*>(getter);
+            if (compositorCode.contains(getter, 6) && code[0] == 0xb8 && code[5] == 0xc3) {
+                int32_t type;
+                std::memcpy(&type, code + 1, sizeof(type));
+                return type;
+            }
             return reinterpret_cast<int (*)(const void*)>(getter)(resource);
+        }
     }
 
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
@@ -52,7 +65,8 @@ inline int resourceType(const void* resource) {
 inline bool install() {
     static const bool installed = [] {
 #if defined(__x86_64__)
-        // Match the native null checks, virtual call, and type switch.
+        // Match the native null checks, virtual call, and type switch. Its
+        // unknown-type path must load the message below: a log, not an assert.
         // Match its owning entry cleanup separately; its call (displacement
         // zeroed below, differs between builds) must land on that body.
         constexpr std::string_view release{
@@ -65,20 +79,29 @@ inline bool install() {
             "\xe8\x00\x00\x00\x00\x48\x8b\xb3\x80\x00\x00\x00"
             "\x48\x8d\x7b\x70", 32};
         static_assert(release.size() >= 33);
+        constexpr std::string_view unknownType{"Unable to release resource of unknown type"};
         constexpr size_t callDisplacement = 17;
         constexpr size_t dispatchOffset = 27;
         constexpr size_t dispatchSize = 6;
         struct Search {
-            std::string_view release;
-            std::string_view owner;
+            std::string_view release, owner, unknownType;
             uintptr_t dispatch{};
-        } search{release, owner};
+        } search{release, owner, unknownType};
 
         dl_iterate_phdr([](dl_phdr_info* info, size_t, void* context) {
             if (info->dlpi_name && *info->dlpi_name) return 0;
             auto& match = *static_cast<Search*>(context);
             Range code;
             Range relro;
+            const auto readable = [&](uintptr_t address, size_t size) {
+                for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+                    const auto& segment = info->dlpi_phdr[i];
+                    const auto start = info->dlpi_addr + segment.p_vaddr;
+                    if (segment.p_type == PT_LOAD && (segment.p_flags & PF_R) &&
+                        Range{start, start + segment.p_filesz}.contains(address, size)) return true;
+                }
+                return false;
+            };
             for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
                 const auto& segment = info->dlpi_phdr[i];
                 const auto start = info->dlpi_addr + segment.p_vaddr;
@@ -94,6 +117,13 @@ inline bool install() {
             const std::string_view text(begin, end - begin);
             const auto body = text.find(match.release);
             if (body == text.npos || text.find(match.release, body + 1) != text.npos) return 1;
+            const auto next = body + match.release.size() + 4;  // After lea rdi,[rip+message].
+            if (next > text.size()) return 1;
+            int32_t displacement;
+            std::memcpy(&displacement, begin + next - 4, sizeof(displacement));
+            const auto message = code.begin + next + displacement;
+            if (!readable(message, match.unknownType.size()) ||
+                std::memcmp(reinterpret_cast<const void*>(message), match.unknownType.data(), match.unknownType.size())) return 1;
             // The one owner cleanup that calls this body.
             const auto head = match.owner.substr(0, callDisplacement);
             const auto tail = match.owner.substr(callDisplacement + 4);
@@ -114,45 +144,20 @@ inline bool install() {
             return 1;
         }, &search);
 
-        const long pageSize = sysconf(_SC_PAGESIZE);
-        if (!search.dispatch || pageSize <= 0) return false;
-        const auto page = static_cast<uintptr_t>(pageSize);
-        const auto first = search.dispatch & ~(page - 1);
-        const auto last = (search.dispatch + dispatchSize + page - 1) & ~(page - 1);
-        auto* region = reinterpret_cast<void*>(first);
-        void* relay = MAP_FAILED;
-        constexpr int noReplace = 0x100000;
-        for (uintptr_t step = 0x10000; step < 0x10000000 && relay == MAP_FAILED; step += 0x10000) {
-            auto* hint = reinterpret_cast<void*>(first + step);
-            relay = mmap(hint, page, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS | noReplace, -1, 0);
-            if (relay != MAP_FAILED && relay != hint) {
-                munmap(relay, page);
-                return false;
-            }
-        }
-        if (relay == MAP_FAILED) return false;
-
+        if (!search.dispatch) return false;
+        // call relay; nop, where the relay jumps to the guard.
+        void* relay = codePatch::nearPage(search.dispatch);
+        if (!relay) return false;
+        const auto page = codePatch::pageSize();
         const unsigned char jump[]{0xff, 0x25, 0, 0, 0, 0};
         const auto destination = reinterpret_cast<uintptr_t>(resourceType);
         std::memcpy(relay, jump, sizeof(jump));
         std::memcpy(static_cast<char*>(relay) + sizeof(jump), &destination, sizeof(destination));
-        if (mprotect(relay, page, PROT_READ | PROT_EXEC) ||
-            mprotect(region, last - first, PROT_READ | PROT_WRITE)) {
-            munmap(relay, page);
-            return false;
-        }
-
-        unsigned char replacement[]{0xe8, 0, 0, 0, 0, 0x90};
-        const auto offset = static_cast<int32_t>(reinterpret_cast<uintptr_t>(relay) -
-                                               (search.dispatch + 5));
+        unsigned char replacement[dispatchSize]{0xe8, 0, 0, 0, 0, 0x90};
+        const auto offset = static_cast<int32_t>(reinterpret_cast<uintptr_t>(relay) - (search.dispatch + 5));
         std::memcpy(replacement + 1, &offset, sizeof(offset));
-        auto* instructions = reinterpret_cast<char*>(search.dispatch);
-        std::memcpy(instructions, replacement, sizeof(replacement));
-        __builtin___clear_cache(instructions, instructions + dispatchSize);
-        if (mprotect(region, last - first, PROT_READ | PROT_EXEC)) {
-            std::memcpy(instructions, release.data() + dispatchOffset, dispatchSize);
-            if (mprotect(region, last - first, PROT_READ | PROT_EXEC)) _exit(127);
+        if (mprotect(relay, page, PROT_READ | PROT_EXEC) ||
+            !codePatch::write(reinterpret_cast<void*>(search.dispatch), replacement, sizeof(replacement))) {
             munmap(relay, page);
             return false;
         }

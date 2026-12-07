@@ -122,6 +122,9 @@ struct HeadsetDisplay {
     uint32_t connector{};
     int lease{-1};
     uint64_t generation{};
+    // Replaced by a token with the connector's new modes. It stays valid for
+    // whoever still holds it, but is no longer listed or leasable.
+    bool retired{};
     VkExtent2D dimensions{};
     std::vector<HeadsetMode> modes;
     std::vector<uint32_t> scanoutFormats;
@@ -333,11 +336,15 @@ VKAPI_ATTR VkResult VKAPI_CALL getDrmDisplay(VkPhysicalDevice gpu, int fd, uint3
         entry->queues.resize(count);
         const std::lock_guard lock(displayMutex);
         // Reuse the connector's token while it is leased or its modes are
-        // unchanged. A changed idle mode list gets a new token; older tokens stay
-        // valid because the compositor may still hold them.
+        // unchanged. A changed idle mode list gets a new token that replaces
+        // the old one; the old one stays valid because the compositor may
+        // still hold it.
+        const auto sameConnector = [&](const auto &item) {
+            return item->instance == entry->instance && item->gpu == gpu && item->device == entry->device &&
+                   item->connector == connector && !item->retired;
+        };
         const auto other = std::find_if(displays.begin(), displays.end(), [&](const auto &item) {
-            return item->instance == entry->instance && item->gpu == gpu &&
-                   item->device == entry->device && item->connector == connector &&
+            return sameConnector(item) &&
                    (item->lease >= 0 ||
                     std::equal(item->modes.begin(), item->modes.end(), entry->modes.begin(), entry->modes.end(),
                                [](const HeadsetMode &a, const HeadsetMode &b) {
@@ -348,6 +355,9 @@ VKAPI_ATTR VkResult VKAPI_CALL getDrmDisplay(VkPhysicalDevice gpu, int fd, uint3
             *out = reinterpret_cast<VkDisplayKHR>(other->get());
             return VK_SUCCESS;
         }
+        displays.reserve(displays.size() + 1);
+        for (const auto &item : displays)
+            item->retired |= sameConnector(item);
         displays.push_back(entry);
         *out = reinterpret_cast<VkDisplayKHR>(entry.get());
         return VK_SUCCESS;
@@ -364,8 +374,8 @@ VKAPI_ATTR VkResult VKAPI_CALL acquireDrmDisplay(VkPhysicalDevice gpu, int fd, V
         return forwardPhysical<PFN_vkAcquireDrmDisplayEXT>("vkAcquireDrmDisplayEXT", gpu, fd, id);
     }
     struct stat stat{};
-    if (entry->gpu != gpu || entry->lease >= 0) {
-        std::fprintf(stderr, "wmr-v3: preflight physical-device conflict or duplicate lease for DRM connector %u\n",
+    if (entry->gpu != gpu || entry->lease >= 0 || entry->retired) {
+        std::fprintf(stderr, "wmr-v3: preflight physical-device conflict, duplicate lease or replaced display for DRM connector %u\n",
                      entry->connector);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -457,7 +467,7 @@ VkResult displayList(VkPhysicalDevice gpu, uint32_t *count, Entry *out, Write wr
     size_t written{};
     const auto capacity = out ? *count : 0;
     for (const auto &entry : displays) {
-        if (entry->gpu != gpu)
+        if (entry->gpu != gpu || entry->retired)
             continue;
         ++available;
         if (written < capacity)
@@ -500,7 +510,7 @@ VKAPI_ATTR VkResult VKAPI_CALL displayPlaneProperties(VkPhysicalDevice gpu, uint
     if (headsetOutput() && bridgeRenderDevice(gpu)) {
         const std::lock_guard lock(displayMutex);
         const auto entry = std::find_if(displays.begin(), displays.end(), [&](const auto &candidate) {
-            return candidate->gpu == gpu;
+            return candidate->gpu == gpu && !candidate->retired;
         });
         if (entry != displays.end())
             return one(count, out, VkDisplayPlanePropertiesKHR{reinterpret_cast<VkDisplayKHR>(entry->get()), 0});
@@ -516,7 +526,7 @@ VKAPI_ATTR VkResult VKAPI_CALL displayPlaneProperties2(VkPhysicalDevice gpu, uin
     if (headsetOutput() && bridgeRenderDevice(gpu)) {
         const std::lock_guard lock(displayMutex);
         const auto entry = std::find_if(displays.begin(), displays.end(), [&](const auto &candidate) {
-            return candidate->gpu == gpu;
+            return candidate->gpu == gpu && !candidate->retired;
         });
         if (entry != displays.end())
             return one(count, out, &VkDisplayPlaneProperties2KHR::displayPlaneProperties,

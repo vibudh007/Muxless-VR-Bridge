@@ -10,41 +10,44 @@
 #include <link.h>
 #include <memory>
 #include <mutex>
-#include <sys/mman.h>
 #include <unordered_map>
-#include <unistd.h>
+#include "code_patch.hpp"
 #include "transfer_ring.hpp"
 
 namespace nativeUpload {
-using Upload=void(*)(void*,VkBuffer,uint64_t,uint64_t,const void*,uint32_t);
+// The six register arguments the matched prologue reads. Any return value is
+// passed through unchanged.
+using Upload=uint64_t(*)(void*,VkBuffer,uint64_t,uint64_t,const void*,uint32_t);
 inline std::atomic<Upload> original{nullptr};
 // Read from the matched uploader before `original` is published: the
 // renderer's {mapped, buffer, memory, used} tuple and the ring's size bound.
 inline uintptr_t slotOffset=0;
 inline uint64_t limit=0;
-inline std::mutex mutex;
-inline std::unordered_map<uintptr_t,std::weak_ptr<TransferRing>> renderers;
-inline void upload(void*renderer,VkBuffer dst,uint64_t offset,uint64_t size,const void*data,uint32_t usage){
+// Never destroyed: the detour can run while the process exits.
+inline std::mutex&mutex=*new std::mutex;
+inline auto&renderers=*new std::unordered_map<uintptr_t,std::weak_ptr<TransferRing>>;
+inline uint64_t upload(void*renderer,VkBuffer dst,uint64_t offset,uint64_t size,const void*data,uint32_t usage){
  auto next=original.load(std::memory_order_acquire);
  // Ordinary uploads keep their original path with only a cursor/bounds check.
  // No registry lookup, allocation, syscall or mutex on the nonoverflow path.
- if(!size||(size<=65535&&size%4==0)){next(renderer,dst,offset,size,data,usage);return;}
+ if(!size||(size<=65535&&size%4==0))return next(renderer,dst,offset,size,data,usage);
  uint64_t used;std::memcpy(&used,static_cast<unsigned char*>(renderer)+slotOffset+offsetof(TransferRing::Fields,used),sizeof(used));
- if(used<limit&&size<limit-used){next(renderer,dst,offset,size,data,usage);return;}
+ if(used<limit&&size<limit-used)return next(renderer,dst,offset,size,data,usage);
  std::shared_ptr<TransferRing>ring;
  {std::lock_guard<std::mutex>g(mutex);auto i=renderers.find(reinterpret_cast<uintptr_t>(renderer));if(i!=renderers.end())ring=i->second.lock();}
- if(!ring){next(renderer,dst,offset,size,data,usage);return;}
+ if(!ring)return next(renderer,dst,offset,size,data,usage);
  // Scope restores the allocator before returning. Pending primary-ring reads
  // are never overwritten, rewound or waited upon here.
  // The native allocator rejects an individual reservation >= its capacity.
  // Split only such oversized uploads; preserve byte offsets and alignment.
- auto*source=static_cast<const unsigned char*>(data);
+ auto*source=static_cast<const unsigned char*>(data);uint64_t result=0;
  while(size){
   auto part=std::min(size,limit-4);
   {auto scope=ring->spill(reinterpret_cast<uintptr_t>(renderer)+slotOffset,part);
-   next(renderer,dst,offset,part,source,usage);}
+   result=next(renderer,dst,offset,part,source,usage);}
   size-=part;offset+=part;source+=part;
  }
+ return result;
 }
 inline void jump(unsigned char*out,uintptr_t target){
  const unsigned char instruction[6]={0xff,0x25,0,0,0,0};std::memcpy(out,instruction,6);std::memcpy(out+6,&target,8);
@@ -60,7 +63,9 @@ inline bool install(){
   //   mov rdi,[rbx+used]; lea rax,[rdi+r12]; cmp rax,bound  (bound = size-1)
   //   add rdi,[rbx+mapped]; mov rsi,[rbx+buffer]; add [rbx+used],r12
   // The tuple's offset and bound come from these instructions; the other
-  // offsets must agree with the tuple layout.
+  // offsets must agree with the tuple layout. The detour reads the tuple
+  // through its first argument, so rbx must be that argument (mov rbx,rdi),
+  // and the function must take no stack arguments (mov reg,[rbp+0x10]).
   static constexpr std::string_view cursorBound{"\x4a\x8d\x04\x27\x48\x3d",6};
   struct Match {uintptr_t entry=0,slot=0;uint64_t limit=0;} found;
   dl_iterate_phdr([](dl_phdr_info*info,size_t,void*raw){
@@ -80,7 +85,8 @@ inline bool install(){
      if(size_t(end-match)<inspectedBytes)break;
      const std::string_view body(match,inspectedBytes);
      auto bound=body.find(cursorBound);
-     if(bound>=7&&bound+10<=body.size()&&body.substr(bound-7,3)=="\x48\x8b\xbb"){
+     const auto stackArgument=[&]{for(size_t i=0;i+2<body.size();++i)if(body[i]=='\x8b'&&(body[i+1]&0xc7)==0x45&&body[i+2]>=0x10)return true;return false;};
+     if(bound>=7&&bound+10<=body.size()&&body.substr(bound-7,3)=="\x48\x8b\xbb"&&body.find("\x48\x89\xfb")<bound&&!stackArgument()){
       const auto used=disp(match+bound-4),limit=disp(match+bound+6);
       const auto slot=used-int32_t(offsetof(TransferRing::Fields,used));
       auto address=body.find(instruction("\x48\x03\xbb",slot+int32_t(offsetof(TransferRing::Fields,mapped))));
@@ -99,19 +105,14 @@ inline bool install(){
   },&found);
   if(!found.entry)return false;
   const auto entry=found.entry;slotOffset=found.slot;limit=found.limit;
- long page=sysconf(_SC_PAGESIZE);if(page<=0)return false;
+  const auto page=codePatch::pageSize();
+  // The original entry, then a jump past it: the trampoline the detour calls.
   auto*trampoline=static_cast<unsigned char*>(mmap(nullptr,page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));if(trampoline==MAP_FAILED)return false;
   std::memcpy(trampoline,entryBytes.data(),entryBytes.size());jump(trampoline+14,entry+14);
   if(mprotect(trampoline,page,PROT_READ|PROT_EXEC)){munmap(trampoline,page);return false;}
-  auto first=entry&~(uintptr_t(page)-1);auto last=(entry+14+page-1)&~(uintptr_t(page)-1);
-  if(mprotect(reinterpret_cast<void*>(first),last-first,PROT_READ|PROT_WRITE)){munmap(trampoline,page);return false;}
   original.store(reinterpret_cast<Upload>(trampoline),std::memory_order_release);
-  jump(reinterpret_cast<unsigned char*>(entry),reinterpret_cast<uintptr_t>(upload));
-  __builtin___clear_cache(reinterpret_cast<char*>(entry),reinterpret_cast<char*>(entry+14));
-  if(mprotect(reinterpret_cast<void*>(first),last-first,PROT_READ|PROT_EXEC)){
-   // Do not leave the executable page writable or nonexecutable after failure.
-   std::memcpy(reinterpret_cast<void*>(entry),entryBytes.data(),entryBytes.size());
-   if(mprotect(reinterpret_cast<void*>(first),last-first,PROT_READ|PROT_EXEC))_exit(127);
+  unsigned char detour[14];jump(detour,reinterpret_cast<uintptr_t>(upload));
+  if(!codePatch::write(reinterpret_cast<void*>(entry),detour,sizeof(detour))){
    original.store(nullptr,std::memory_order_release);munmap(trampoline,page);return false;
   }
   std::fprintf(stderr,"STEAMVR_RING native overflow spill installed; ring capacity unchanged\n");return true;

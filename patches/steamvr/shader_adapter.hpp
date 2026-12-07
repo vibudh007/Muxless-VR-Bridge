@@ -10,8 +10,9 @@ struct Dispatch {
   PFN_vkDestroyShaderModule destroyShader;
   PFN_vkCreateGraphicsPipelines createGraphics;
 };
-static std::mutex dispatchMutex;
-static std::unordered_map<VkDevice, Dispatch> dispatches;
+// Never destroyed: Vulkan calls can arrive while the process exits.
+static std::mutex &dispatchMutex = *new std::mutex;
+static auto &dispatches = *new std::unordered_map<VkDevice, Dispatch>;
 static void registerDevice(VkDevice device, PFN_vkGetDeviceProcAddr next) {
   Dispatch dispatch{reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
                         next(device, "vkCreateDescriptorSetLayout")),

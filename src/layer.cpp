@@ -384,6 +384,9 @@ ENTRY VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDevice
     const auto next = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     const auto nextInstance = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    // Each layer below advances this shared link as it creates the device, so
+    // a second attempt must start from here again.
+    const auto below = link->u.pLayerInfo;
     const auto create = reinterpret_cast<PFN_vkCreateDevice>(
         nextInstance ? nextInstance(instance->handle, "vkCreateDevice") : nullptr);
     if (!next || !create) {
@@ -708,8 +711,10 @@ ENTRY VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDevice
             std::fprintf(stderr, "wmr-v3: preflight GPU queue priority: %s\n",
                          result == VK_SUCCESS ? "high" : "default (high refused)");
         }
-        if (result != VK_SUCCESS)
+        if (result != VK_SUCCESS) {
+            link->u.pLayerInfo = below;
             result = create(physical, &request, allocator, out);
+        }
         if (result != VK_SUCCESS) {
             if (enabled())
                 std::fprintf(stderr, "wmr-v3: preflight device: downstream vkCreateDevice returned %d\n", result);

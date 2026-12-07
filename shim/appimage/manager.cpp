@@ -23,8 +23,8 @@
 #include "../../patches/steamvr/pipewire_metadata.hpp"
 #include "../../patches/steamvr/room_setup_exit.hpp"
 #include "../../runtime/vr_profile.hpp"
+#include "../../runtime/profile_protocol.hpp"
 #include "../version.hpp"
-#include "../config_text.hpp"
 #include "../gpu_launch.hpp"
 #include "../steam_launch.hpp"
 #include "../subprocess.hpp"
@@ -56,10 +56,36 @@ static json managedManifest(const fs::path&libdir){
  })}};
 }
 static std::string read(const fs::path&p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});}
-static json readJson(const fs::path&p){try{return json::parse(read(p));}catch(...){return json::object();}}
-static void write(const fs::path&p,const std::string&data){fs::create_directories(p.parent_path());auto tmp=p;tmp+=".new-"+std::to_string(getpid());{std::ofstream f(tmp,std::ios::binary);f<<data;if(!f)throw std::runtime_error("Cannot write "+tmp.string());}fs::rename(tmp,p);}
+// Missing: empty. Unreadable or corrupt: an error naming the file, never a silent {}.
+static json readJson(const fs::path&p){
+ if(fs::symlink_status(p).type()==fs::file_type::not_found)return json::object();
+ std::ifstream f(p,std::ios::binary);std::string text(std::istreambuf_iterator<char>(f),{});
+ json value=json::parse(text,nullptr,false);
+ if(!f.is_open()||f.bad()||value.is_discarded())throw std::runtime_error("Cannot read "+p.string()+": unreadable or not valid JSON");
+ return value;
+}
+// Atomic and durable: a same-directory temporary is synced, renamed over the
+// target, and the directory synced. Keeps an existing target's mode, or applies
+// `mode` (new files: 0666 less umask); writes through a symlink so the link
+// survives. With `expected`, refuses if the target changed since it was read.
+static void write(const fs::path&target,const std::string&data,const std::string*expected=nullptr,mode_t mode=0){
+ const auto p=fs::is_symlink(fs::symlink_status(target))?fs::canonical(target):target;
+ fs::create_directories(p.parent_path());
+ struct stat st{};const bool existing=!stat(p.c_str(),&st);
+ auto tmp=p;tmp+=".wmr-"+std::to_string(getpid());fs::remove(tmp);
+ const int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,mode?mode:0666);
+ if(fd<0)throw std::runtime_error("Cannot stage "+p.string());
+ try{
+  for(size_t done=0;done<data.size();){const auto n=::write(fd,data.data()+done,data.size()-done);if(n<0&&errno==EINTR)continue;if(n<=0)throw std::runtime_error("Cannot write "+p.string());done+=size_t(n);}
+  if((mode?fchmod(fd,mode):existing?fchmod(fd,st.st_mode&07777):0)||fsync(fd))throw std::runtime_error("Cannot write "+p.string());
+  if(expected&&read(p)!=*expected)throw std::runtime_error(p.string()+" changed concurrently; quit Steam and SteamVR, then retry");
+  fs::rename(tmp,p);
+ }catch(...){close(fd);std::error_code ec;fs::remove(tmp,ec);throw;}
+ close(fd);
+ const int directory=open(p.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(directory>=0){fsync(directory);close(directory);}
+}
 static std::string digest(const fs::path&p){std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("Cannot hash "+p.string());return picosha2::hash256_hex_string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());}
-static void copyManaged(const fs::path&from,const fs::path&to){fs::create_directories(to.parent_path());auto tmp=to;tmp+=".new-"+std::to_string(getpid());try{fs::copy_file(from,tmp,fs::copy_options::overwrite_existing);fs::permissions(tmp,fs::perms::owner_all|fs::perms::group_read|fs::perms::group_exec|fs::perms::others_read|fs::perms::others_exec);fs::rename(tmp,to);}catch(...){std::error_code ec;fs::remove(tmp,ec);throw;}}
 static std::pair<int,std::string> command(const std::vector<std::string>&args){return boundedCommand(args);}
 static std::vector<int> processes(const std::string&name,const fs::path&proc="/proc"){std::vector<int>out;std::error_code ec;for(auto&e:fs::directory_iterator(proc,ec)){auto id=e.path().filename().string();if(id.empty()||id.find_first_not_of("0123456789")!=std::string::npos)continue;struct stat st{};if(stat(e.path().c_str(),&st)||st.st_uid!=getuid())continue;if(gpuLaunch::processNamed(e.path(),name)&&!gpuLaunch::zombieProcess(e.path()))out.push_back(std::stoi(id));}return out;}
 static std::vector<std::string> lex(const std::string&s){std::vector<std::string>v;size_t i=0;while(i<s.size()){if(isspace((unsigned char)s[i])){i++;continue;}if(s[i]=='/'&&i+1<s.size()&&s[i+1]=='/'){while(i<s.size()&&s[i]!='\n')i++;continue;}if(s[i]=='{'||s[i]=='}'){v.push_back(s.substr(i++,1));continue;}std::string t;if(s[i]=='"'){i++;while(i<s.size()&&s[i]!='"'){if(s[i]=='\\'&&i+1<s.size())i++;t+=s[i++];}if(i<s.size())i++;}else{while(i<s.size()&&!isspace((unsigned char)s[i])&&s[i]!='{'&&s[i]!='}')t+=s[i++];}v.push_back(t);}return v;}
@@ -67,8 +93,19 @@ static json parseVdf(const std::vector<std::string>&v,size_t&i){json o=json::obj
 static json vdf(const fs::path&p){auto tokens=lex(read(p));size_t index=0;return parseVdf(tokens,index);}
 static fs::path appDir(){const char*p=getenv("APPDIR");if(p&&*p&&fs::exists(fs::path(p)/"payload.json"))return p;auto self=selfPath();if(fs::exists(self.parent_path().parent_path().parent_path()/"payload.json"))return self.parent_path().parent_path().parent_path();return self.parent_path();}
 static fs::path probePath(){auto bundled=appDir()/"usr/bin/muxless-vr-bridge-probe";if(fs::exists(bundled))return bundled;return selfPath().parent_path()/"muxless-vr-bridge-probe";}
-struct Discovery {fs::path steamvr,oasis,openvr;std::set<fs::path>steamRoots,libraries;};
-static Discovery discover(){Discovery d;auto conf=xdg("XDG_CONFIG_HOME",home()/".config");d.openvr=conf/"openvr/openvrpaths.vrpath";auto paths=readJson(d.openvr);
+// SteamVR's own registry. Missing: nothing registered. Unparseable: left untouched.
+struct OpenVrPaths {fs::path file;std::string text,error;json value=json::object();bool present=false;};
+static OpenVrPaths readOpenVr(){
+ OpenVrPaths o;o.file=xdg("XDG_CONFIG_HOME",home()/".config")/"openvr/openvrpaths.vrpath";
+ o.present=fs::symlink_status(o.file).type()!=fs::file_type::not_found;if(!o.present)return o;
+ o.text=read(o.file);o.value=json::parse(o.text,nullptr,false);
+ if(o.value.is_discarded()||!o.value.is_object()||(o.value.contains("external_drivers")&&!o.value["external_drivers"].is_array())){
+  o.error="Cannot parse "+o.file.string();o.value=json::object();
+ }
+ return o;
+}
+struct Discovery {fs::path steamvr,oasis,openvr;std::string openvrError;std::set<fs::path>steamRoots,libraries;};
+static Discovery discover(){Discovery d;const auto openvr=readOpenVr();d.openvr=openvr.file;d.openvrError=openvr.error;const auto&paths=openvr.value;
  if(paths.contains("runtime"))for(auto&p:paths["runtime"])if(p.is_string()&&fs::exists(fs::path(p.get<std::string>())/"bin/linux64/vrcompositor")){d.steamvr=p.get<std::string>();break;}
  if(paths.contains("external_drivers"))for(auto&p:paths["external_drivers"])if(p.is_string()&&fs::exists(fs::path(p.get<std::string>())/"bin/linux64/driver_oasis.so")){d.oasis=p.get<std::string>();break;}
  for(auto root:{home()/".local/share/Steam",home()/".steam/root",home()/".steam/steam",xdg("XDG_DATA_HOME",home()/".local/share")/"Steam"})if(fs::exists(root/"steamapps")){root=fs::weakly_canonical(root);d.steamRoots.insert(root);d.libraries.insert(root);auto libraries=vdf(root/"steamapps/libraryfolders.vdf");if(libraries.contains("libraryfolders"))for(auto it=libraries["libraryfolders"].begin();it!=libraries["libraryfolders"].end();++it){if(it.value().is_object()&&it.value().contains("path"))d.libraries.insert(it.value()["path"].get<std::string>());}}
@@ -86,7 +123,8 @@ static void reportHeadsetDriver(json&report,const Discovery&d){
  if(present)check(report,"Oasis (WMR driver)","ok",d.oasis.string()+"; not a bridge dependency");
  else check(report,"headset driver","ok","Use your headset's SteamVR driver; Oasis is not required by the bridge");
 }
-static json doctor(){auto d=discover();json r={{"schema",1},{"version",MUXLESS_VR_BRIDGE_VERSION},{"checks",json::array()},{"paths",{{"steamvr",d.steamvr.string()},{"oasis",d.oasis.string()},{"openvr",d.openvr.string()},{"manifest",manifestPath().string()},{"configuration",(config()/"settings.conf").string()},{"logs",(state()/"runs").string()}}}};
+static json doctor(){auto d=discover();json r={{"schema",1},{"version",MUXLESS_VR_BRIDGE_VERSION},{"checks",json::array()},{"paths",{{"steamvr",d.steamvr.string()},{"oasis",d.oasis.string()},{"openvr",d.openvr.string()},{"manifest",manifestPath().string()},{"logs",(state()/"runs").string()}}}};
+ if(!d.openvrError.empty())check(r,"OpenVR paths","warn",d.openvrError+"; the installer leaves it untouched");
  gpuLaunch::Plan renderGpu{};
  try{renderGpu=gpuLaunch::detect(probePath());auto wrongSteam=gpuLaunch::incompatible(gpuLaunch::steamProcesses(renderGpu));r["render_gpu"]={{"name",renderGpu.name},{"selector",renderGpu.selector},{"device_uuid",renderGpu.uuid},{"driver",renderGpu.driver},{"system_driver_discovery",renderGpu.systemDrivers},{"discovery",renderGpu.discovery}};check(r,"render GPU","ok",renderGpu.name+"; "+renderGpu.selector);check(r,"Steam GPU selection",wrongSteam.empty()?"ok":"warn",wrongSteam.empty()?"No incompatible Steam client found; launch with wmr-gpu-bridge --steam":"Steam PID(s) "+wrongSteam+" use a different or unverified GPU selection; fully exit Steam and use wmr-gpu-bridge --steam");}catch(const std::exception&e){check(r,"render GPU","error",e.what());}
  struct utsname machine{};uname(&machine);check(r,"architecture",std::string(machine.machine)=="x86_64"?"ok":"error",machine.machine);int libcMajor=0,libcMinor=0;sscanf(gnu_get_libc_version(),"%d.%d",&libcMajor,&libcMinor);check(r,"glibc",(libcMajor>2||(libcMajor==2&&libcMinor>=28))?"ok":"error",std::string(gnu_get_libc_version())+" (requires 2.28 or newer)");
@@ -166,10 +204,6 @@ static json runtimeStatus(const fs::path&proc="/proc"){
 }
 
 static bool under(const fs::path&p,const fs::path&root){auto relative=fs::weakly_canonical(p).lexically_relative(fs::weakly_canonical(root));return !relative.empty()&&*relative.begin()!="..";}
-static bool profileHelperAuthorized(const fs::path&path){
- struct stat st{};
- return !lstat(path.c_str(),&st)&&S_ISREG(st.st_mode)&&st.st_uid==0&&(st.st_mode&S_ISUID)&&!(st.st_mode&0022);
-}
 // True when any GPU driver advertises a named VR power profile.
 static bool vrProfileAdvertised(){
  std::error_code ec;
@@ -180,18 +214,59 @@ static bool vrProfileAdvertised(){
  }
  return false;
 }
-// The profile control is root-owned, so authorization needs an administrator
-// once per helper build. Ask within the install flow, only where it matters.
-static bool authorizeProfileHelper(const fs::path&helper){
- if(profileHelperAuthorized(helper))return true;
- if(!vrProfileAdvertised())return false;
- std::fputs("Authorizing the VR power-profile helper (administrator password requested)...\n",stderr);
- const pid_t child=fork();
- if(!child){execlp("pkexec","pkexec",helper.c_str(),"--authorize",nullptr);_exit(127);}
- if(child>0)while(waitpid(child,nullptr,0)<0&&errno==EINTR){}
- return profileHelperAuthorized(helper);
+static constexpr const char*helperDirectory="/usr/local/libexec/muxless-vr-bridge"; // Holds vrProfile::helperPath.
+static bool helperInstalled(const std::string&hash){
+ if(hash.empty()||!vrProfile::helperTrusted())return false;
+ try{return digest(vrProfile::helperPath)==hash;}catch(const std::exception&){return false;}
 }
-static bool verifyPayload(){auto root=appDir();auto payload=readJson(root/"payload.json");if(!payload.contains("files"))throw std::runtime_error("Payload manifest missing; use the AppImage to install");for(auto&file:payload["files"]){auto path=root/file["path"].get<std::string>();if(!under(path,root)||digest(path)!=file["sha256"].get<std::string>())throw std::runtime_error("Payload integrity check failed: "+path.string());}return true;}
+static void pkexec(std::vector<const char*>args){
+ args.insert(args.begin(),"pkexec");args.push_back(nullptr);
+ const pid_t child=fork();
+ if(!child){execvp("pkexec",const_cast<char*const*>(args.data()));_exit(127);}
+ if(child>0)while(waitpid(child,nullptr,0)<0&&errno==EINTR){}
+}
+// The profile control is root-owned, so an administrator authorizes the helper
+// once per helper build. The root step trusts no user-writable path: a fixed
+// system shell copies the bytes into a root-owned directory, checks them
+// against the verified payload's hash, and only then sets setuid.
+static void authorizeProfileHelper(const fs::path&source,const std::string&hash){
+ static constexpr const char*script=R"sh(set -eu
+d=/usr/local/libexec/muxless-vr-bridge
+umask 022
+mkdir -p -- "$d"
+case $(stat -c %u%A -- "$d") in 0d????-??-?) ;; *) echo "$d must be a root-owned directory only root can write" >&2; exit 1;; esac
+t=$(mktemp -- "$d/.muxless-vr-profile.XXXXXX")
+trap 'rm -f -- "$t"' EXIT
+cat -- "$1" >"$t"
+[ "$(sha256sum <"$t")" = "$2  -" ] || { echo "VR profile helper changed before authorization" >&2; exit 1; }
+chmod 4755 -- "$t"
+mv -f -- "$t" "$d/muxless-vr-profile")sh";
+ std::fputs("Authorizing the VR power-profile helper (administrator password requested)...\n",stderr);
+ pkexec({"/bin/sh","-c",script,"sh",source.c_str(),hash.c_str()});
+}
+// Removes the system helper while it is the one this installation authorized.
+static std::string removeProfileHelper(const json&record){
+ struct stat st{};
+ if(lstat(vrProfile::helperPath,&st))return "absent";
+ const auto ours=[&](const char*key){return record.is_object()&&record.contains(key)&&helperInstalled(record[key].get<std::string>());};
+ if(!ours("sha256")&&!ours("previous_sha256"))return std::string("kept ")+vrProfile::helperPath+": not the helper this installation authorized";
+ std::fputs("Removing the VR power-profile helper (administrator password requested)...\n",stderr);
+ pkexec({"/bin/sh","-c","rm -f -- \"$1\" && rmdir -- \"${1%/*}\" 2>/dev/null || :","sh",vrProfile::helperPath});
+ if(lstat(vrProfile::helperPath,&st))return "removed";
+ return std::string("left in place; remove it with: sudo rm ")+vrProfile::helperPath+" && sudo rmdir "+helperDirectory;
+}
+// The verified payload, read once: the bytes hashed are the bytes installed.
+static std::map<std::string,std::string> loadPayload(){
+ const auto root=appDir();const auto manifest=readJson(root/"payload.json");
+ if(!manifest.contains("files")||!manifest["files"].is_array())throw std::runtime_error("Payload manifest missing; use the AppImage to install");
+ std::map<std::string,std::string> payload;
+ for(const auto&file:manifest["files"]){
+  const auto name=file.value("path",std::string()),path=(root/name).string();auto data=read(path);
+  if(name.empty()||!under(path,root)||picosha2::hash256_hex_string(data)!=file.value("sha256",std::string()))throw std::runtime_error("Payload integrity check failed: "+path);
+  payload[name]=std::move(data);
+ }
+ return payload;
+}
 
 struct LaunchSlot {size_t start=0,end=0,insert=0;std::string value;bool found=false,app=false;};
 static bool vdfKey(std::string value,const char* key){for(auto&c:value)c=std::tolower(static_cast<unsigned char>(c));return value==key;}
@@ -239,89 +314,60 @@ static LaunchSlot launchSlot(const std::string&text){
  walk({});return result;
 }
 
-static std::vector<fs::path> steamConfigurations(){
- std::vector<fs::path>files;std::set<fs::path>roots;std::error_code ec;
+// Every account profile that lists SteamVR, read once. A profile that cannot
+// be parsed carries `error`; it is left untouched and reported.
+struct SteamProfile {fs::path file;std::string text,error;LaunchSlot slot;};
+static std::vector<SteamProfile> steamProfiles(){
+ std::vector<SteamProfile>profiles;std::set<fs::path>roots;std::error_code ec;
  // Removal discovers Steam profiles independently of runtime/driver JSON.
  for(auto root:{home()/".local/share/Steam",home()/".steam/root",home()/".steam/steam",xdg("XDG_DATA_HOME",home()/".local/share")/"Steam"})if(fs::exists(root/"steamapps"))roots.insert(fs::weakly_canonical(root));
- for(auto root:roots){auto userdata=root/"userdata";if(!fs::exists(userdata))continue;for(auto&e:fs::directory_iterator(userdata,ec)){auto file=e.path()/"config/localconfig.vdf";if(fs::is_regular_file(file)&&launchSlot(read(file)).app)files.push_back(file);}}
- return files;
+ for(auto root:roots){auto userdata=root/"userdata";if(!fs::exists(userdata))continue;for(auto&e:fs::directory_iterator(userdata,ec)){
+  SteamProfile p{e.path()/"config/localconfig.vdf"};if(!fs::is_regular_file(p.file))continue;p.text=read(p.file);
+  try{p.slot=launchSlot(p.text);if(!p.slot.app)continue;}catch(const std::exception&error){p.error=error.what();}
+  profiles.push_back(std::move(p));
+ }}
+ return profiles;
 }
-static std::string removeWrapper(std::string value,const fs::path&launcher){
- for(auto token:{"\""+launcher.string()+"\"",launcher.string()}){size_t position;while((position=value.find(token))!=std::string::npos){bool left=position==0||isspace((unsigned char)value[position-1]);size_t end=position+token.size();bool right=end==value.size()||isspace((unsigned char)value[end]);if(!left||!right)break;if(end<value.size()&&value[end]==' ')end++;value.erase(position,end-position);}}
- return value;
-}
-static void setLaunch(const fs::path&file,const std::string&value){
- auto before=read(file),text=before;auto slot=launchSlot(text);
+static void setLaunch(const SteamProfile&profile,const std::string&value){
+ auto text=profile.text;const auto&slot=profile.slot;
  if(slot.found)text.replace(slot.start,slot.end-slot.start,json(value).dump());
- else if(slot.app)text.insert(slot.insert,"\t\t\t\t\t\t\"LaunchOptions\"\t\t"+json(value).dump()+"\n\t\t\t\t\t");
- else throw std::runtime_error("SteamVR profile disappeared");
+ else text.insert(slot.insert,"\t\t\t\t\t\t\"LaunchOptions\"\t\t"+json(value).dump()+"\n\t\t\t\t\t");
  if(launchSlot(text).value!=value)throw std::runtime_error("SteamVR launch option could not be serialized safely");
- auto mode=fs::status(file).permissions();auto temporary=file;temporary+=".new-"+std::to_string(getpid());
- try{
-  {std::ofstream out(temporary,std::ios::binary);out<<text;if(!out)throw std::runtime_error("Cannot stage SteamVR launch options");}
-  fs::permissions(temporary,mode);
-  if(read(file)!=before)throw std::runtime_error("Steam profile changed concurrently; quit Steam and retry installation");
-  fs::rename(temporary,file);
- }catch(...){std::error_code ec;fs::remove(temporary,ec);throw;}
+ write(profile.file,text,&profile.text);
 }
 static bool managerSkipSteamConfig=false;
-static json configureSteamProfiles(const std::vector<fs::path>&profiles,const fs::path&launcher,bool running){
+// `before` stays the value from before the first install while the option
+// still holds exactly what that install wrote, so uninstall can restore it.
+static json configureSteam(const std::vector<SteamProfile>&profiles,const json&previous){
  json changes=json::array();
- for(auto file:profiles){
-  auto before=launchSlot(read(file)).value;
+ const auto launcher=(prefix()/"bin/wmr-gpu-bridge").string();const bool running=!processes("steam").empty();
+ for(const auto&p:profiles){
+  if(!p.error.empty()){changes.push_back({{"file",p.file.string()},{"applied",false},{"note","Left untouched: "+p.error}});continue;}
+  const auto&current=p.slot.value;auto before=current;
+  for(const auto&c:previous)if(c.value("file","")==p.file.string()&&c.value("applied",false)&&c.value("after","")==current)before=c.value("before",current);
   try{
-   auto after=steamLaunch::configure(before,launcher.string());
-   if(!running&&after!=before)setLaunch(file,after);
-   changes.push_back({{"file",file.string()},{"before",before},{"after",after},{"applied",!running},{"note",running?"Steam is running; exit Steam and rerun --install to apply":"Existing environment, driver launcher and arguments preserved"}});
+   auto after=steamLaunch::configure(current,launcher);
+   if(!running&&after!=current)setLaunch(p,after);
+   changes.push_back({{"file",p.file.string()},{"before",before},{"after",after},{"applied",!running||after==current},{"note",running?"Steam is running; exit Steam and rerun --install to apply":"Existing environment, driver launcher and arguments preserved"}});
   }catch(const std::exception&e){
-   changes.push_back({{"file",file.string()},{"before",before},{"after",before},{"applied",false},{"note",e.what()}});
+   changes.push_back({{"file",p.file.string()},{"before",current},{"after",current},{"applied",false},{"note",e.what()}});
   }
  }
  return changes;
 }
-static json configureSteam(){
- if(managerSkipSteamConfig)return json::array();
- return configureSteamProfiles(steamConfigurations(),prefix()/"bin/wmr-gpu-bridge",!processes("steam").empty());
-}
 static void verifySteamLaunch(json&report){
  auto launcher=prefix()/"bin/wmr-gpu-bridge";
- for(auto file:steamConfigurations()){
-  auto value=launchSlot(read(file)).value;
+ for(const auto&p:steamProfiles()){
+  const auto name="SteamVR launch integration ("+p.file.string()+")";
+  if(!p.error.empty()){check(report,name,"warn","Cannot parse this Steam profile: "+p.error);continue;}
   try{
-   bool valid=steamLaunch::installed(value,launcher.string());
-   check(report,"SteamVR launch integration ("+file.string()+")",valid?"ok":"warn",valid?"Bridge runs before the existing SteamVR launcher":"Bridge is missing or is an argument to another launcher; fully quit Steam and rerun --install. Suggested: "+steamLaunch::configure(value,launcher.string()));
-  }catch(const std::exception&e){check(report,"SteamVR launch integration ("+file.string()+")","warn",e.what());}
+   bool valid=steamLaunch::installed(p.slot.value,launcher.string());
+   check(report,name,valid?"ok":"warn",valid?"Bridge runs before the existing SteamVR launcher":"Bridge is missing or is an argument to another launcher; fully quit Steam and rerun --install. Suggested: "+steamLaunch::configure(p.slot.value,launcher.string()));
+  }catch(const std::exception&e){check(report,name,"warn",e.what());}
  }
 }
 
-static bool hasOwnedLaunchOption(const fs::path&launcher){for(auto file:steamConfigurations())if(launchSlot(read(file)).value.find(launcher.string())!=std::string::npos)return true;return false;}
 struct ManagerLock {int fd;ManagerLock(){fs::create_directories(state());fd=open((state()/"manager.lock").c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0600);if(fd<0||flock(fd,LOCK_EX))throw std::runtime_error("Cannot lock installation state");}~ManagerLock(){flock(fd,LOCK_UN);close(fd);}};
-
-static void replaceRepairFile(const fs::path& path, const std::string& before, const std::string& after) {
- const auto mode = fs::status(path).permissions();
- auto temporary = path.string() + ".wmr-XXXXXX";
- const int fd = mkstemp(temporary.data());
- if (fd < 0) throw std::runtime_error("Cannot stage SteamVR repair in " + path.parent_path().string());
- try {
-  for (size_t written = 0; written < after.size();) {
-   const auto count = ::write(fd, after.data() + written, after.size() - written);
-   if (count < 0 && errno == EINTR) continue;
-   if (count <= 0) throw std::runtime_error("Cannot write staged SteamVR repair");
-   written += static_cast<size_t>(count);
-  }
-  if (fchmod(fd, static_cast<mode_t>(mode)) || fsync(fd))
-   throw std::runtime_error("Cannot finalize staged SteamVR repair");
-  if (!fs::is_regular_file(fs::symlink_status(path)) || read(path) != before)
-   throw std::runtime_error("SteamVR file changed during repair; exit Steam and retry");
-  fs::rename(temporary, path);
- } catch (...) {
-  close(fd);
-  std::error_code ec;
-  fs::remove(temporary, ec);
-  throw;
- }
- close(fd);
-}
 
 // Earlier releases edited these files; both repairs now run in memory as
 // patches 7 and 8. These commands report and undo such an edit. Each repair
@@ -336,11 +382,15 @@ static constexpr SteamVRFileRepair roomSetupRepair{
 static constexpr SteamVRFileRepair pipewireAudioRepair{
  "--pipewire-audio-fix", "PipeWire audio metadata handler", "bin/linux64/vrserver", steamvrPipewire::locate};
 
-// Whether every located span holds its repaired (or stock) bytes.
-static bool repairState(const steamvrFile::Spans& spans, std::string_view bytes, bool repaired) {
- return !spans.empty() && std::all_of(spans.begin(), spans.end(), [&](const steamvrFile::Span& span) {
-  return bytes.substr(span.offset, span.stock.size()) == (repaired ? span.repaired : span.stock);
- });
+// Counts the located spans holding their stock and their repaired bytes.
+static std::pair<size_t, size_t> spanStates(const steamvrFile::Spans& spans, std::string_view bytes) {
+ size_t stock = 0, repaired = 0;
+ for (const auto& span : spans) {
+  const auto current = bytes.substr(span.offset, span.stock.size());
+  stock += current == span.stock;
+  repaired += current == span.repaired;
+ }
+ return {stock, repaired};
 }
 
 static json repairSteamVRFile(const SteamVRFileRepair& repair, const std::string& action) {
@@ -360,15 +410,20 @@ static json repairSteamVRFile(const SteamVRFileRepair& repair, const std::string
   throw std::runtime_error(std::string("Missing or unsupported ") + repair.description + ": " + path.string());
  const auto before = read(path);
  const auto spans = repair.locate(before);
- const bool stock = repairState(spans, before, false), edited = repairState(spans, before, true);
- json result{{"path", path.string()}, {"state", stock ? "stock" : edited ? "edited by an earlier release" : "unrecognized"},
+ const auto [stock, repaired] = spanStates(spans, before);
+ // Recognized: every span holds either its stock or its repaired bytes.
+ const bool known = !spans.empty() && stock + repaired == spans.size();
+ json result{{"path", path.string()},
+             {"state", !known ? "unrecognized" : !repaired ? "stock" : !stock ? "edited by an earlier release" : "partly edited by an earlier release"},
              {"sha256", picosha2::hash256_hex_string(before)}};
- if (!restore || !edited) return result;
+ if (!restore || (known && !repaired)) return result;
+ if (!known) throw std::runtime_error(std::string("Unrecognized ") + repair.description + " left unchanged: " + path.string());
  auto after = before;
  for (const auto& span : spans) after.replace(span.offset, span.stock.size(), span.stock);
- if (!repairState(repair.locate(after), after, false))
+ const auto restored = repair.locate(after);
+ if (restored.empty() || spanStates(restored, after).first != restored.size())
   throw std::runtime_error("Restored SteamVR file did not match the stock instructions or metadata");
- replaceRepairFile(path, before, after);
+ write(path, after, &before);
  result["state"] = "stock";
  result["changed"] = true;
  result["sha256"] = picosha2::hash256_hex_string(after);
@@ -376,25 +431,24 @@ static json repairSteamVRFile(const SteamVRFileRepair& repair, const std::string
 }
 
 
-static fs::path openvrPaths(){return xdg("XDG_CONFIG_HOME",home()/".config")/"openvr/openvrpaths.vrpath";}
 static bool managedDriverEntry(const json&entry,const fs::path&managedPrefix){
  return entry.is_string()&&fs::path(entry.get<std::string>()).filename()==vrserverDriverName&&
         under(entry.get<std::string>(),managedPrefix/"lib/wmr-gpu-bridge");
 }
 // Replaces every package-owned driver entry with `directory` (empty: unregister); other drivers stay.
-static json registerVrserverDriver(const fs::path&directory,const fs::path&managedPrefix){
- const auto file=openvrPaths();
- if(!fs::is_regular_file(file))return {{"path",file.string()},{"registered",false}};
- auto paths=json::parse(read(file));
- auto&drivers=paths["external_drivers"];
+static json registerVrserverDriver(OpenVrPaths openvr,const fs::path&directory,const fs::path&managedPrefix){
+ json result={{"path",openvr.file.string()},{"registered",false}};
+ if(!openvr.present)return result;
+ if(!openvr.error.empty()){result["note"]=openvr.error+"; left untouched";return result;}
+ auto&drivers=openvr.value["external_drivers"];
  json kept=json::array();
  if(drivers.is_array())for(const auto&entry:drivers)if(!managedDriverEntry(entry,managedPrefix))kept.push_back(entry);
  if(!directory.empty())kept.push_back(directory.string());
- if(kept!=drivers&&!(drivers.is_null()&&kept.empty())){drivers=kept;write(file,paths.dump(1,'\t')+"\n");}
- return {{"path",file.string()},{"registered",!directory.empty()}};
+ if(kept!=drivers&&!(drivers.is_null()&&kept.empty())){drivers=kept;write(openvr.file,openvr.value.dump(1,'\t')+"\n",&openvr.text);}
+ result["registered"]=!directory.empty();return result;
 }
 static bool vrserverDriverRegistered(const fs::path&directory){
- const auto drivers=readJson(openvrPaths()).value("external_drivers",json::array());
+ const auto drivers=readOpenVr().value.value("external_drivers",json::array());
  return std::find(drivers.begin(),drivers.end(),json(directory.string()))!=drivers.end();
 }
 // Removes `directory` and its parents while they are empty, stopping at `stop`.
@@ -460,13 +514,66 @@ static void patchHelp(){
  std::cout<<"Disabling a required repair can reintroduce crashes. No SteamVR files are edited.\n\n"
           <<" all\n   -toggle between enabling and disabling every patch.\n";
 }
+// Removal protocol 1: schema-1 receipts remain readable by legacy AppImages.
+// New metadata is additive; paths and receipt order are part of the ABI.
+static bool lexicallyUnder(const fs::path&p,const fs::path&root){
+ if(!p.is_absolute()||p!=p.lexically_normal())return false;
+ auto relative=p.lexically_relative(root.lexically_normal());
+ return !relative.empty()&&relative!="."&&*relative.begin()!="..";
+}
+static bool isHash(const json&h){return h.is_string()&&h.get<std::string>().size()==64&&h.get<std::string>().find_first_not_of("0123456789abcdef")==std::string::npos;}
+static void validateRemoval(const json&receipt,const fs::path&managedPrefix){
+ if(!managedPrefix.is_absolute()||managedPrefix!=managedPrefix.lexically_normal()||managedPrefix==managedPrefix.root_path())throw std::runtime_error("Invalid install prefix in receipt");
+ if(!receipt.contains("files")||!receipt["files"].is_array()||receipt.value("schema",1)!=1)throw std::runtime_error("Unsupported or malformed removal receipt");
+ auto data=xdg("XDG_DATA_HOME",managedPrefix/"share");
+ auto manifest=data/"vulkan/implicit_layer.d/wmr_gpu_bridge.json";
+ auto desktop=data/"applications/wmr-gpu-bridge-steam.desktop";
+ auto lib=managedPrefix/"lib/wmr-gpu-bridge";
+ for(const auto&f:receipt["files"]){
+  if(!f.is_object()||!f.contains("path")||!f["path"].is_string()||!f.contains("sha256")||!f["sha256"].is_string())throw std::runtime_error("Malformed owned file in receipt");
+  fs::path p=f["path"].get<std::string>();
+  if(!isHash(f["sha256"]))throw std::runtime_error("Invalid owned checksum in receipt");
+  if(f.contains("previous_sha256")&&!isHash(f["previous_sha256"]))throw std::runtime_error("Invalid previous checksum");
+  bool payload=lexicallyUnder(p,lib)&&under(p.parent_path(),lib);
+  bool fixed=p==managedPrefix/"bin/wmr-gpu-bridge"||p==manifest||p==desktop;
+  if(!payload&&!fixed)throw std::runtime_error("Receipt contains an out-of-scope path");
+  if(f.contains("previous_target")&&(!f["previous_target"].is_string()||!lexicallyUnder(fs::path(f["previous_target"].get<std::string>()),lib)))throw std::runtime_error("Invalid previous desktop alias");
+  if(f.value("kind","")=="desktop-symlink"){
+   if(p!=desktop||!f.contains("target")||!f["target"].is_string()||!lexicallyUnder(fs::path(f["target"].get<std::string>()),lib))throw std::runtime_error("Invalid desktop alias in receipt");
+  }
+ }
+ if(receipt.value("manifest",manifest.string())!=manifest.string())throw std::runtime_error("Receipt manifest does not match managed registration");
+ const auto launch=receipt.value("launch_options",json::array());
+ if(!launch.is_array())throw std::runtime_error("Malformed launch options in receipt");
+ for(const auto&c:launch)if(!c.is_object()||!c.value("file",json()).is_string()||!c.value("before",json("")).is_string()||!c.value("after",json("")).is_string()||!c.value("applied",json(false)).is_boolean())
+  throw std::runtime_error("Malformed launch options in receipt");
+ if(receipt.contains("vr_profile_helper")){
+  const auto&h=receipt["vr_profile_helper"];
+  if(!h.is_object()||!isHash(h.value("sha256",json()))||(h.contains("previous_sha256")&&!isHash(h["previous_sha256"])))throw std::runtime_error("Malformed VR profile helper record in receipt");
+ }
+}
+// The validated receipt's prefix. Only that prefix can update or remove it.
+static fs::path receiptPrefix(const json&receipt){
+ const auto recorded=receipt.is_object()?receipt.value("prefix",json(prefix().string())):json();
+ if(!recorded.is_string())throw std::runtime_error("Invalid install prefix in receipt");
+ validateRemoval(receipt,recorded.get<std::string>());return recorded.get<std::string>();
+}
+// Another prefix or data directory would carry the old paths over and make the
+// receipt unremovable, so changing either requires removal with the old ones.
+static void requireSameInstallation(const json&receipt){
+ const auto field=[&](const char*key,const std::string&current){const auto v=receipt.is_object()?receipt.value(key,json(current)):json();return v.is_string()?v.get<std::string>():std::string("(invalid)");};
+ const auto installed=field("prefix",prefix().string()),manifest=field("manifest",manifestPath().string());
+ if(installed!=prefix().string()||manifest!=manifestPath().string())
+  throw std::runtime_error("Installed with prefix "+installed+" and Vulkan manifest "+manifest+"; run --uninstall with that WMR_BRIDGE_PREFIX and XDG_DATA_HOME first");
+ validateRemoval(receipt,prefix());
+}
 static json togglePatches(std::string target){
  if(target.rfind("SVR-",0)==0)target.erase(0,4);
  if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";else if(target=="5")target="010";else if(target=="6")target="011";else if(target=="7")target="003A";else if(target=="8")target="012";
  if(target!="all"&&std::none_of(std::begin(patches),std::end(patches),[&](const Patch&p){return target==p.id;}))throw std::runtime_error("Unknown patch ID; use --toggle-patches help");
  ManagerLock lock;auto receiptFile=state()/"install-receipt.json";auto receipt=readJson(receiptFile);
- if(!receipt.contains("files"))throw std::runtime_error("Install the AppImage before changing patches");
- if(receipt.value("prefix","")!=prefix().string())throw std::runtime_error("Installation prefix differs from receipt");
+ if(!fs::exists(receiptFile))throw std::runtime_error("Install the AppImage before changing patches");
+ requireSameInstallation(receipt);
  bool allOn=std::all_of(std::begin(patches),std::end(patches),[](const Patch&p){return patchOn(p);});
  json changes=json::array();
  for(const auto&p:patches)if(target=="all"||target==p.id){
@@ -502,9 +609,12 @@ static json applySteamVRTuning(){
          {"forceDisableLinuxVulkanAsync",true},{"inHMDRoomSetupDebug",true}};
 }
 
-static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();for(const auto&c:preflight["checks"])if(c["level"]=="error")throw std::runtime_error("Preflight: "+c["name"].get<std::string>()+": "+c["detail"].get<std::string>()+"; run --doctor for the full report");if(!processes("vrcompositor").empty()||!processes("vrserver").empty())throw std::runtime_error("Close SteamVR before installing/upgrading");
+static json install(){const auto payload=loadPayload();ManagerLock lock;auto preflight=doctor();for(const auto&c:preflight["checks"])if(c["level"]=="error")throw std::runtime_error("Preflight: "+c["name"].get<std::string>()+": "+c["detail"].get<std::string>()+"; run --doctor for the full report");if(!processes("vrcompositor").empty()||!processes("vrserver").empty())throw std::runtime_error("Close SteamVR before installing/upgrading");
+ // Every input is read and validated before the first write.
  legacyShaderFiles();
- auto root=appDir(),libdir=libraryDirectory();json receipt=readJson(state()/"install-receipt.json");if(!receipt.contains("files"))receipt["files"]=json::array();std::map<std::string,json>files;for(auto&f:receipt["files"])files[f["path"].get<std::string>()]=f;
+ const auto libdir=libraryDirectory(),receiptFile=state()/"install-receipt.json";json receipt=readJson(receiptFile);
+ if(fs::exists(receiptFile))requireSameInstallation(receipt);else receipt={{"files",json::array()}};
+ std::map<std::string,json>files;for(auto&f:receipt["files"])files[f["path"].get<std::string>()]=f;
  auto existing=readJson(manifestPath());
  if(fs::exists(manifestPath())){
   json layers=existing.contains("layers")?existing["layers"]:json::array();
@@ -525,6 +635,22 @@ static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();f
      (previous==files.end()||!ownedFile(path,status,previous->second)))
    throw std::runtime_error("Patch setting is not owned or was modified: "+path.string());
  }
+ std::vector<std::pair<const std::string*,fs::path>>copies;
+ for(const auto&[source,destination]:std::initializer_list<std::pair<const char*,fs::path>>{
+  {"usr/lib/libmuxless_vr_bridge.so",libdir/"libmuxless_vr_bridge.so"},{"usr/lib/libsteamvr_runtime_patches.so",libdir/"libsteamvr_runtime_patches.so"},
+  {"usr/bin/wmr-gpu-bridge",prefix()/"bin/wmr-gpu-bridge"},{"usr/bin/muxless-vr-bridge-manager",libdir/"muxless-vr-bridge-manager"},
+  {"usr/bin/muxless-vr-bridge-probe",libdir/"muxless-vr-bridge-probe"},{"usr/bin/muxless-vr-profile",libdir/"muxless-vr-profile"},
+  {"usr/lib/steamvr-driver/driver.vrdrivermanifest",vrserverDriverDirectory(libdir)/"driver.vrdrivermanifest"},
+  {"usr/lib/steamvr-driver/driver_muxless_steamvr_patches.so",vrserverDriverDirectory(libdir)/"bin/linux64/driver_muxless_steamvr_patches.so"}}){
+  const auto found=payload.find(source);
+  if(found==payload.end())throw std::runtime_error(std::string("Payload lacks ")+source);
+  copies.push_back({&found->second,destination});
+ }
+ const auto helperHash=picosha2::hash256_hex_string(payload.at("usr/bin/muxless-vr-profile"));
+ const auto previousHelper=receipt.value("vr_profile_helper",json::object()).value("sha256","");
+ const auto profiles=managerSkipSteamConfig?std::vector<SteamProfile>{}:steamProfiles();
+ const auto openvr=readOpenVr();
+ // Writes begin here.
  auto desktop=steamDesktop();
  auto oldShortcut=files.find(desktop.string());
  if(oldShortcut!=files.end()){
@@ -535,28 +661,33 @@ static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();f
    files.erase(oldShortcut);
   }
  }
+ // The root-owned helper lives outside the prefix, recorded as additive receipt metadata.
+ json helper=helperInstalled(previousHelper)?json{{"path",vrProfile::helperPath},{"sha256",previousHelper}}:json();
  // Write-ahead ownership: an interrupted copy/upgrade remains removable.
  auto persistReceipt=[&](){
   json current={{"schema",1},{"removal_protocol",1},{"version",MUXLESS_VR_BRIDGE_VERSION},{"prefix",prefix().string()},{"manifest",manifestPath().string()},{"files",json::array()}};
+  if(!helper.is_null())current["vr_profile_helper"]=helper;
   if(files.count(desktop.string()))current["files"].push_back(files.at(desktop.string()));
   for(auto&f:files)if(f.first!=desktop.string())current["files"].push_back(f.second);
-  write(state()/"install-receipt.json",current.dump(2)+"\n");
+  write(receiptFile,current.dump(2)+"\n");
  };
  auto record=[&](const fs::path&path,const std::string&hash){
   json owned={{"path",path.string()},{"sha256",hash}};auto old=files.find(path.string());
   if(old!=files.end()&&old->second.value("sha256","")!=hash)owned["previous_sha256"]=old->second["sha256"];
   files[path.string()]=owned;persistReceipt();
  };
- std::vector<std::pair<fs::path,fs::path>>copies={{root/"usr/lib/libmuxless_vr_bridge.so",libdir/"libmuxless_vr_bridge.so"},{root/"usr/lib/libsteamvr_runtime_patches.so",libdir/"libsteamvr_runtime_patches.so"},{root/"usr/bin/wmr-gpu-bridge",prefix()/"bin/wmr-gpu-bridge"},{root/"usr/bin/muxless-vr-bridge-manager",libdir/"muxless-vr-bridge-manager"},{root/"usr/bin/muxless-vr-bridge-probe",libdir/"muxless-vr-bridge-probe"},{root/"usr/bin/muxless-vr-profile",libdir/"muxless-vr-profile"},
-  {root/"usr/lib/steamvr-driver/driver.vrdrivermanifest",vrserverDriverDirectory(libdir)/"driver.vrdrivermanifest"},
-  {root/"usr/lib/steamvr-driver/driver_muxless_steamvr_patches.so",vrserverDriverDirectory(libdir)/"bin/linux64/driver_muxless_steamvr_patches.so"}};
- for(auto&pair:copies){
-  const auto hash=digest(pair.first);
-  const bool keepAuthorized=pair.second.filename()=="muxless-vr-profile"&&profileHelperAuthorized(pair.second)&&digest(pair.second)==hash;
-  record(pair.second,hash);
-  if(!keepAuthorized)copyManaged(pair.first,pair.second);
+ // The user copy of the helper is an ordinary payload file: the source the
+ // root step checks, never setuid itself.
+ for(const auto&[data,destination]:copies){record(destination,picosha2::hash256_hex_string(*data));write(destination,*data,nullptr,0755);}
+ const bool advertised=vrProfileAdvertised();
+ if(advertised&&!helperInstalled(helperHash)){
+  helper={{"path",vrProfile::helperPath},{"sha256",helperHash}};if(!previousHelper.empty()&&previousHelper!=helperHash)helper["previous_sha256"]=previousHelper;
+  persistReceipt();authorizeProfileHelper(libdir/"muxless-vr-profile",helperHash);
  }
- const bool profileAuthorized=authorizeProfileHelper(libdir/"muxless-vr-profile");
+ const bool helperReady=helperInstalled(helperHash);
+ if(helperReady)helper={{"path",vrProfile::helperPath},{"sha256",helperHash}};
+ else if(!helperInstalled(previousHelper))helper=json();
+ else helper={{"path",vrProfile::helperPath},{"sha256",previousHelper}};
  auto manifest=managedManifest(libdir);
  for(const auto&p:patches){
   auto path=patchDirectory()/p.file;
@@ -566,9 +697,9 @@ static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();f
  auto observer=patchDirectory()/"descriptor-observer.enabled";std::string observerText="0\n";
  record(observer,picosha2::hash256_hex_string(observerText));write(observer,observerText);
  auto manifestText=manifest.dump(2)+"\n";record(manifestPath(),picosha2::hash256_hex_string(manifestText));write(manifestPath(),manifestText);
- auto configFile=config()/"settings.conf";if(fs::exists(configFile)&&!fs::exists(state()/"configuration-before-appimage.conf"))write(state()/"configuration-before-appimage.conf",read(configFile));auto settings=read(configFile);settings=bridgeSettings::set(settings,"enabled","1",true);write(configFile,settings);
- auto launchChanges=configureSteam();
- auto driverRegistration=registerVrserverDriver(vrserverDriverDirectory(libdir),prefix());
+ const auto previousLaunch=receipt.value("launch_options",json::array());
+ auto launchChanges=managerSkipSteamConfig?previousLaunch:configureSteam(profiles,previousLaunch);
+ auto driverRegistration=registerVrserverDriver(openvr,vrserverDriverDirectory(libdir),prefix());
  for(auto it=files.begin();it!=files.end();){
   fs::path path=it->first;
   if(under(path,prefix()/"lib/wmr-gpu-bridge")&&!under(path,libdir)&&!under(path,patchDirectory())){
@@ -582,81 +713,80 @@ static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();f
  }
  for(auto&f:files){f.second.erase("previous_sha256");f.second.erase("previous_target");}receipt={{"launch_options",launchChanges},{"steamvr_driver",driverRegistration},{"schema",1},{"version",MUXLESS_VR_BRIDGE_VERSION},{"prefix",prefix().string()},{"manifest",manifestPath().string()},{"files",json::array()}};// Compatibility ABI: unlink desktop alias before removing its payload.
  receipt["removal_protocol"]=1;
+ if(!helper.is_null())receipt["vr_profile_helper"]=helper;
  if(files.count(desktop.string()))receipt["files"].push_back(files.at(desktop.string()));
  for(auto&f:files)if(f.first!=desktop.string())receipt["files"].push_back(f.second);
- write(state()/"install-receipt.json",receipt.dump(2)+"\n");
+ write(receiptFile,receipt.dump(2)+"\n");
  for(const auto& path:legacyShaderFiles())fs::remove(path);
- return {{"installed",true},{"version",MUXLESS_VR_BRIDGE_VERSION},{"launch_option","\""+(prefix()/"bin/wmr-gpu-bridge").string()+"\" %command%"},{"launch_options",launchChanges},{"steamvr_driver",driverRegistration},{"vr_profile_helper",profileAuthorized?"authorized":"not authorized"},{"note",processes("steam").empty()?"per-user activation installed; review launch_options for changes or manual configuration notes":"per-user activation installed; Steam is running so launch options were not edited. Fully quit Steam and rerun --install to preserve and wrap its existing driver launcher"}};
+ return {{"installed",true},{"version",MUXLESS_VR_BRIDGE_VERSION},{"launch_option","\""+(prefix()/"bin/wmr-gpu-bridge").string()+"\" %command%"},{"launch_options",launchChanges},{"steamvr_driver",driverRegistration},
+         {"vr_profile_helper",helperReady?"authorized":advertised?"not authorized":"not needed; no GPU advertises a VR power profile"},
+         {"note",processes("steam").empty()?"per-user activation installed; review launch_options for changes or manual configuration notes":"per-user activation installed; Steam is running so launch options were not edited. Fully quit Steam and rerun --install to preserve and wrap its existing driver launcher"}};
 }
-static json verify(){json report={{"checks",json::array()},{"runtime",runtimeStatus()}};auto receipt=readJson(state()/"install-receipt.json");if(!receipt.contains("files")){check(report,"installation receipt","error","missing; install using AppImage");return report;}for(auto&f:receipt["files"]){fs::path path=f["path"].get<std::string>();bool ok=fs::is_regular_file(path)&&digest(path)==f["sha256"].get<std::string>();check(report,path.string(),ok?"ok":"error",ok?"checksum matches":"missing or changed");}auto manifest=readJson(manifestPath());json layers=manifest.value("layers",json::array());if(manifest.contains("layer"))layers.push_back(manifest["layer"]);
+static json verify(){json report={{"checks",json::array()},{"runtime",runtimeStatus()}};auto receipt=readJson(state()/"install-receipt.json");if(!receipt.contains("files")){check(report,"installation receipt","error","missing; install using AppImage");return report;}
+ try{receiptPrefix(receipt);}catch(const std::exception&e){check(report,"installation receipt","error",e.what());return report;}
+ for(auto&f:receipt["files"]){fs::path path=f["path"].get<std::string>();bool ok=fs::is_regular_file(path)&&digest(path)==f["sha256"].get<std::string>();check(report,path.string(),ok?"ok":"error",ok?"checksum matches":"missing or changed");}auto manifest=readJson(manifestPath());json layers=manifest.value("layers",json::array());if(manifest.contains("layer"))layers.push_back(manifest["layer"]);
  const bool correctRegistration=manifest==managedManifest(libraryDirectory());
  check(report,"Vulkan registration",correctRegistration?"ok":"error",correctRegistration?
        "Bridge activation and repair layer order match the package":"Managed layer registration differs from this package; rerun --install");
  for(const auto&layer:layers){auto library=layer.value("library_path","");void*handle=dlopen(library.c_str(),RTLD_NOW|RTLD_LOCAL);bool ok=handle&&dlsym(handle,"vkNegotiateLoaderLayerInterfaceVersion");check(report,layer.value("name","layer"),ok?"ok":"error",ok?"library dependencies resolve and loader entry point exists":(handle?"entry point missing":dlerror()));if(handle)dlclose(handle);}
- const auto helper=libraryDirectory()/"muxless-vr-profile";
- const bool authorized=profileHelperAuthorized(helper);
- check(report,"VR workload profile helper",authorized?"ok":"warn",authorized?
-       "Authorized for driver-advertised VR mode":"Not authorized; rerun --install and approve the administrator prompt");
+ const bool authorized=helperInstalled(receipt.value("vr_profile_helper",json::object()).value("sha256","")),advertised=vrProfileAdvertised();
+ check(report,"VR workload profile helper",authorized||!advertised?"ok":"warn",authorized?std::string("Authorized at ")+vrProfile::helperPath:
+       !advertised?"No GPU advertises a VR power profile; not needed":"Not authorized; rerun --install and approve the administrator prompt");
  const auto driver=vrserverDriverDirectory(libraryDirectory());
  const auto driverLibrary=driver/"bin/linux64/driver_muxless_steamvr_patches.so";
  const bool registered=vrserverDriverRegistered(driver);
  check(report,"SteamVR server repair driver registration",registered?"ok":"warn",registered?
-       "Registered for vrserver repairs ("+driver.string()+")":"Not registered in "+openvrPaths().string()+"; vrserver repairs (SVR-010) are inactive. Quit SteamVR and rerun --install");
+       "Registered for vrserver repairs ("+driver.string()+")":"Not registered in "+readOpenVr().file.string()+"; vrserver repairs (SVR-010) are inactive. Quit SteamVR and rerun --install");
  {void*handle=dlopen(driverLibrary.c_str(),RTLD_NOW|RTLD_LOCAL);bool ok=handle&&dlsym(handle,"HmdDriverFactory");
   check(report,"SteamVR server repair driver",ok?"ok":"error",ok?"library dependencies resolve and driver entry point exists":(handle?"entry point missing":dlerror()));if(handle)dlclose(handle);}
  verifySteamLaunch(report);return report;}
-// Removal protocol 1: schema-1 receipts remain readable by legacy AppImages.
-// New metadata is additive; paths and receipt order are part of the ABI.
-static bool lexicallyUnder(const fs::path&p,const fs::path&root){
- if(!p.is_absolute()||p!=p.lexically_normal())return false;
- auto relative=p.lexically_relative(root.lexically_normal());
- return !relative.empty()&&relative!="."&&*relative.begin()!="..";
-}
-static void validateRemoval(const json&receipt,const fs::path&managedPrefix){
- if(!managedPrefix.is_absolute()||managedPrefix!=managedPrefix.lexically_normal()||managedPrefix==managedPrefix.root_path())throw std::runtime_error("Invalid install prefix in receipt");
- if(!receipt.contains("files")||!receipt["files"].is_array()||receipt.value("schema",1)!=1)throw std::runtime_error("Unsupported or malformed removal receipt");
- auto data=xdg("XDG_DATA_HOME",managedPrefix/"share");
- auto manifest=data/"vulkan/implicit_layer.d/wmr_gpu_bridge.json";
- auto desktop=data/"applications/wmr-gpu-bridge-steam.desktop";
- auto lib=managedPrefix/"lib/wmr-gpu-bridge";
- for(const auto&f:receipt["files"]){
-  if(!f.is_object()||!f.contains("path")||!f["path"].is_string()||!f.contains("sha256")||!f["sha256"].is_string())throw std::runtime_error("Malformed owned file in receipt");
-  fs::path p=f["path"].get<std::string>();auto hash=f["sha256"].get<std::string>();
-  if(hash.size()!=64||hash.find_first_not_of("0123456789abcdef")!=std::string::npos)throw std::runtime_error("Invalid owned checksum in receipt");
-  if(f.contains("previous_sha256")){if(!f["previous_sha256"].is_string())throw std::runtime_error("Invalid previous checksum");auto previous=f["previous_sha256"].get<std::string>();if(previous.size()!=64||previous.find_first_not_of("0123456789abcdef")!=std::string::npos)throw std::runtime_error("Invalid previous checksum");}
-  bool payload=lexicallyUnder(p,lib)&&under(p.parent_path(),lib);
-  bool fixed=p==managedPrefix/"bin/wmr-gpu-bridge"||p==manifest||p==desktop;
-  if(!payload&&!fixed)throw std::runtime_error("Receipt contains an out-of-scope path");
-  if(f.contains("previous_target")&&(!f["previous_target"].is_string()||!lexicallyUnder(fs::path(f["previous_target"].get<std::string>()),lib)))throw std::runtime_error("Invalid previous desktop alias");
-  if(f.value("kind","")=="desktop-symlink"){
-   if(p!=desktop||!f.contains("target")||!f["target"].is_string()||!lexicallyUnder(fs::path(f["target"].get<std::string>()),lib))throw std::runtime_error("Invalid desktop alias in receipt");
-  }
- }
- if(receipt.value("manifest",manifest.string())!=manifest.string())throw std::runtime_error("Receipt manifest does not match managed registration");
-}
 static json uninstall(){
  ManagerLock lock;
  if(!processes("vrcompositor").empty()||!processes("vrserver").empty())throw std::runtime_error("Close SteamVR before uninstalling");
- auto receiptFile=state()/"install-receipt.json";auto receipt=readJson(receiptFile);
+ auto receiptFile=state()/"install-receipt.json";
  if(!fs::exists(receiptFile)){
   if(fs::symlink_status(manifestPath()).type()!=fs::file_type::not_found||fs::symlink_status(prefix()/"bin/wmr-gpu-bridge").type()!=fs::file_type::not_found)throw std::runtime_error("No install receipt; refusing untracked removal");
   return {{"removed",json::array()},{"preserved_modified_files",json::array()},{"already_uninstalled",true}};
  }
- auto managedPrefix=fs::path(receipt.value("prefix",prefix().string()));validateRemoval(receipt,managedPrefix);
- if(!processes("steam").empty()&&hasOwnedLaunchOption(managedPrefix/"bin/wmr-gpu-bridge"))throw std::runtime_error("Close Steam to safely remove its shim launch option, then retry uninstall");
- // Disable first. Preserve diagnostic/user settings and never run an executable
- // named by a receipt. No GPU probe, payload or Oasis is needed for removal.
- auto configFile=config()/"settings.conf";write(configFile,bridgeSettings::set(read(configFile),"enabled","0"));
- for(auto file:steamConfigurations()){auto slot=launchSlot(read(file));auto cleaned=removeWrapper(slot.value,managedPrefix/"bin/wmr-gpu-bridge");if(cleaned!=slot.value)setLaunch(file,cleaned);}
- auto driverRegistration=registerVrserverDriver({},managedPrefix);
+ const auto receipt=readJson(receiptFile);const auto managedPrefix=receiptPrefix(receipt);
+ const auto launcher=(managedPrefix/"bin/wmr-gpu-bridge").string();
+ // Every edit is planned before the first write. Never run an executable named
+ // by a receipt; no GPU probe, payload or Oasis is needed for removal. A
+ // foreign file that cannot be parsed is left untouched, unless it still
+ // starts what this removal deletes.
+ std::vector<std::pair<const SteamProfile*,std::string>>launchEdits;json untouched=json::array();
+ const auto profiles=steamProfiles();
+ for(const auto&p:profiles){
+  if(!p.error.empty()){
+   if(p.text.find(launcher)!=std::string::npos)throw std::runtime_error("Cannot parse "+p.file.string()+" ("+p.error+"), and it still starts the bridge; remove the bridge from SteamVR's launch options in Steam, then retry");
+   untouched.push_back(p.file.string()+": "+p.error);continue;
+  }
+  // The option from before installation returns while it still holds exactly
+  // what install wrote; otherwise only the bridge's own token is removed.
+  auto value=p.slot.value;
+  for(const auto&c:receipt.value("launch_options",json::array()))if(c.value("file","")==p.file.string()&&c.value("applied",false)&&c.value("after","")==value)value=c.value("before",value);
+  try{value=steamLaunch::remove(value,launcher);}catch(const std::exception&e){
+   if(value.find(launcher)!=std::string::npos)throw std::runtime_error(p.file.string()+": "+e.what()+"; remove the bridge from SteamVR's launch options in Steam, then retry");
+  }
+  if(value!=p.slot.value)launchEdits.push_back({&p,value});
+ }
+ if(!launchEdits.empty()&&!processes("steam").empty())throw std::runtime_error("Close Steam to safely remove its shim launch option, then retry uninstall");
+ const auto openvr=readOpenVr();
+ if(!openvr.error.empty()&&openvr.text.find(vrserverDriverName)!=std::string::npos)throw std::runtime_error(openvr.error+", and it still lists the bridge's SteamVR driver; repair it, then retry");
+ for(const auto&[profile,value]:launchEdits)setLaunch(*profile,value);
+ auto driverRegistration=registerVrserverDriver(openvr,{},managedPrefix);
  json kept=json::array(),removed=json::array();
  for(auto&f:receipt["files"]){
   fs::path p=f["path"].get<std::string>();auto status=fs::symlink_status(p);if(status.type()==fs::file_type::not_found)continue;
   if(ownedFile(p,status,f)){fs::remove(p);removed.push_back(p.string());if(lexicallyUnder(p,managedPrefix/"lib/wmr-gpu-bridge"))removeEmptyParents(p.parent_path(),managedPrefix/"lib/wmr-gpu-bridge");}
   else kept.push_back(p.string());
  }
+ const auto helper=removeProfileHelper(receipt.value("vr_profile_helper",json()));
+ // Earlier releases wrote an `enabled` flag that nothing read.
+ const auto settings=config()/"settings.conf";const auto flag=read(settings);
+ if(flag=="enabled=0\n"||flag=="enabled=1\n"){fs::remove(settings);removeEmptyParents(config(),config().parent_path());}
  if(kept.empty())fs::remove(receiptFile);
- return {{"removed",removed},{"preserved_modified_files",kept},{"steamvr_driver",driverRegistration},{"logs_preserved",(state()/"runs").string()},{"removal_protocol",1},{"note","Shim disabled and launch integration removed; modified files and logs preserved. Other Steam arguments, drivers, calibration, udev and Bluetooth untouched."}};
+ return {{"removed",removed},{"preserved_modified_files",kept},{"untouched_steam_profiles",untouched},{"steamvr_driver",driverRegistration},{"vr_profile_helper",helper},{"logs_preserved",(state()/"runs").string()},{"removal_protocol",1},{"note","Launch integration removed; modified files and logs preserved. Other Steam arguments, drivers, calibration, udev and Bluetooth untouched."}};
 }
 static void print(const json&r,bool machine){if(machine){std::cout<<r.dump(2)<<"\n";return;}if(r.contains("checks"))for(auto&c:r["checks"])std::cout<<"["<<c["level"].get<std::string>()<<"] "<<c["name"].get<std::string>()<<": "<<c["detail"].get<std::string>()<<"\n";if(r.contains("paths"))std::cout<<"Paths:\n"<<r["paths"].dump(2)<<"\n";if(r.contains("runtime"))std::cout<<"Runtime:\n"<<r["runtime"].dump(2)<<"\n";if(!r.contains("checks"))std::cout<<r.dump(2)<<"\n";}
 static void logs(bool follow){fs::path selected;uintmax_t offset=0;for(;;){auto list=runs();fs::path latest;if(!list.empty()){fs::file_time_type time=fs::file_time_type::min();for(auto&e:fs::directory_iterator(list[0]))if(e.path().extension()==".log"&&fs::last_write_time(e.path())>time){latest=e.path();time=fs::last_write_time(e.path());}}if(!latest.empty()){if(latest!=selected){selected=latest;offset=0;std::cout<<"--- "<<selected<<" ---\n";}auto size=fs::file_size(selected);if(size<offset)offset=0;std::ifstream f(selected);f.seekg(offset);std::string chunk(std::istreambuf_iterator<char>(f),{});std::cout<<chunk<<std::flush;offset=size;}else if(!follow){std::cout<<"No managed SteamVR runs yet.\n";}if(!follow)break;std::this_thread::sleep_for(std::chrono::milliseconds(250));}}

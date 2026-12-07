@@ -1,6 +1,6 @@
 # SteamVR runtime patchset
 
-This library is packaged with Muxless VR Bridge and runs independently of the display transport. Selected repairs are available in the SteamVR compositor and in Steam's web helper across versions. No repair is tied to a SteamVR version. Each one identifies its target from what it observes: Vulkan objects, a unique instruction match, or a file's own metadata. It stays inactive, and says so in the log or in `status`, when nothing matches exactly.
+This library is packaged with Muxless VR Bridge and runs independently of the display transport. Selected repairs are available in the SteamVR compositor and in Steam's web helper across versions. No repair is tied to a SteamVR version. Each one identifies its target from what it observes: Vulkan objects, a unique instruction match, or a file's own metadata. It stays inactive, and says so in the log or in `status`, when nothing matches exactly. Repairs that edit a running process's code keep each page's existing protection and add write access only for the write; where the system refuses that, they write through `/proc/self/mem`. A refused write leaves that repair inactive.
 
 ## 001 — Descriptor cache ownership
 
@@ -8,7 +8,7 @@ This library is packaged with Muxless VR Bridge and runs independently of the di
 
 ## 002 — Shader/layout compatibility
 
-`shader_adapter.hpp` and `shader_compat.hpp` recognize the affected shader/layout combination and repair construction of that pipeline. There are no per-frame shader-repair hooks. The shader is recognized by structure, not by hash: a vertex shader that writes the `Layer` output from a 32-bit integer loaded through one access chain into a set 0, binding 0 uniform buffer that nothing else uses. Its variant writes layer 0 instead. The variant is used only for pipelines whose layout lacks that vertex uniform buffer. Of SteamVR 2.19.6's 350 shaders, only `unlit_vs` matches, and its variant is byte-identical to the earlier hash-pinned repair.
+`shader_adapter.hpp` and `shader_compat.hpp` recognize the affected shader/layout combination and repair construction of that pipeline. There are no per-frame shader-repair hooks. The shader is recognized by structure, not by hash: a vertex shader that writes the `Layer` output from a 32-bit integer loaded through one access chain into a set 0, binding 0 uniform block that nothing else uses. Its variant writes layer 0 instead and no longer declares that uniform. The variant is used only for pipelines whose layout lacks a vertex uniform buffer at that binding. Of SteamVR 2.19.6's 350 shaders, only `unlit_vs` matches.
 
 ## 006 — Upload staging retirement
 
@@ -16,7 +16,7 @@ This library is packaged with Muxless VR Bridge and runs independently of the di
 
 ## 009 — Shared resource release
 
-The compositor can fault during native cleanup when a released shared resource still has an owning entry. This repair checks for a unique match of the release and caller instructions, verifies that the caller's call lands on the release (its displacement may differ between builds), and guards the virtual dispatch. SteamVR still performs the rest of the entry cleanup.
+The compositor can fault during native cleanup when a released shared resource still has an owning entry. This repair checks for a unique match of the release and caller instructions, verifies that the caller's call lands on the release (its displacement may differ between builds), and guards the virtual dispatch. The guard reads a resource's type only through one of the compositor's own type getters, so a destroyed object is skipped rather than dispatched. SteamVR still performs the rest of the entry cleanup.
 
 ## 010 — Camera status reply
 
@@ -40,7 +40,7 @@ Settings live under `PREFIX/lib/wmr-gpu-bridge/patches/`, within the frozen remo
 
 After Room Setup saves calibration, the Unity assembly's `Valve.VR.InteractionSystem.Util.Quit` calls `Process.GetCurrentProcess().Kill()`. The repair makes it call `UnityEngine.Application.Quit` so Unity and OpenVR can shut down normally. The regular SteamVR entry and the Fedora launcher use the same assembly.
 
-Room Setup is a Unity application that uses Vulkan, so the patch layer loads in it. Unity creates its instance before Mono loads the scripts. SteamVR's client library creates another instance after them, at `VR_Init`. At each instance in `steamvr_room_setup`, `room_setup_exit.hpp` asks Mono, through `libmono.so`'s exported API, whether `Assembly-CSharp` is loaded. Once it is, the patch reads the assembly's .NET metadata. It finds the `Util.Quit` method and the `GetCurrentProcess`, `Kill` and `Application.Quit` member references by name and signature, each of which must be unique. It replaces the method body in Mono's loaded image, before Mono first compiles it, and only when that body is exactly the stock call sequence. The file is not edited. Any other process, including games that ship the same SteamVR Interaction System code, is left alone.
+Room Setup is a Unity application that uses Vulkan, so the patch layer loads in it. Unity creates its instance before Mono loads the scripts. SteamVR's client library creates another instance after them, at `VR_Init`. At each instance in `steamvr_room_setup`, `room_setup_exit.hpp` asks Mono, through the loaded Mono library's exported API, whether `Assembly-CSharp` is loaded. Once it is, the patch reads the assembly's .NET metadata. It finds the `Util.Quit` method and the `GetCurrentProcess`, `Kill` and `Application.Quit` member references by name and signature, each of which must be unique. It replaces the method body in Mono's loaded image, before Mono first compiles it, and only when that body is exactly the stock call sequence. The file is not edited. Any other process, including games that ship the same SteamVR Interaction System code, is left alone.
 
 ## 012 — PipeWire audio metadata
 

@@ -16,11 +16,10 @@
 // finds the same bytes in the file, so the manager can restore a vrserver that
 // an earlier release edited on disk.
 
+#include "code_patch.hpp"
 #include "file_repair.hpp"
 #include <cstring>
 #include <link.h>
-#include <sys/mman.h>
-#include <unistd.h>
 
 namespace steamvrPipewire {
 
@@ -128,14 +127,14 @@ inline steamvrFile::Spans locate(std::string_view elf) {
     return {{at, withCall(stockCallback), withCall(repairedCallback)}, {range, word(stockRange), word(repairedRange)}};
 }
 
-enum class Result { applied, alreadyApplied, notFound, protectFailed };
+enum class Result { applied, alreadyApplied, notFound, writeFailed };
 
 inline const char* describe(Result result) {
     switch (result) {
     case Result::applied: return "applied";
     case Result::alreadyApplied: return "already-applied";
     case Result::notFound: return "not-found (handler changed or fixed; repair inactive)";
-    case Result::protectFailed: return "memory-protection-failed (repair inactive)";
+    case Result::writeFailed: return "write-failed (repair inactive)";
     }
     return "unknown";
 }
@@ -144,33 +143,60 @@ inline const char* describe(Result result) {
 // (driver load time). Uses only C library calls.
 inline Result install() {
 #if defined(__x86_64__)
-    struct Scan { unsigned char* code = nullptr; bool repaired = false; int count = 0; const unsigned char* index = nullptr; } scan;
+    // The main executable: its one callback match and its unwind index.
+    struct Scan {
+        ElfW(Addr) base = 0;
+        const ElfW(Phdr)* segments = nullptr;  // Mapped with the executable.
+        ElfW(Half) segmentCount = 0;
+        unsigned char* code = nullptr;
+        bool repaired = false;
+        int count = 0;
+    } scan;
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) {
         auto& s = *static_cast<Scan*>(data);
+        s.base = info->dlpi_addr, s.segments = info->dlpi_phdr, s.segmentCount = info->dlpi_phnum;
         for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
             const auto& segment = info->dlpi_phdr[i];
-            const auto start = info->dlpi_addr + segment.p_vaddr;
-            if (segment.p_type == PT_GNU_EH_FRAME) s.index = reinterpret_cast<const unsigned char*>(start);
             if (segment.p_type != PT_LOAD || !(segment.p_flags & PF_X)) continue;
-            const std::string_view code(reinterpret_cast<const char*>(start), segment.p_filesz);
+            const std::string_view code(reinterpret_cast<const char*>(info->dlpi_addr + segment.p_vaddr), segment.p_filesz);
             find(code, [&](size_t at, bool repaired) {
-                s.code = reinterpret_cast<unsigned char*>(start + at);
+                s.code = reinterpret_cast<unsigned char*>(info->dlpi_addr + segment.p_vaddr + at);
                 s.repaired = repaired;
                 ++s.count;
             });
         }
         return 1;  // The main executable only.
     }, &scan);
-    if (scan.count != 1 || !scan.index) return Result::notFound;
+    if (scan.count != 1) return Result::notFound;
+
+    // Whether [at, at + size) lies in one segment of type `type`.
+    const auto inside = [&](const unsigned char* at, size_t size, uint32_t type) {
+        const auto address = reinterpret_cast<uintptr_t>(at);
+        for (unsigned i = 0; i < scan.segmentCount; ++i) {
+            const auto& segment = scan.segments[i];
+            const auto start = scan.base + segment.p_vaddr;
+            if (segment.p_type == type && address >= start && size <= segment.p_filesz &&
+                address - start <= segment.p_filesz - size) return true;
+        }
+        return false;
+    };
+    const unsigned char* h = nullptr;
+    size_t indexSize = 0;
+    for (unsigned i = 0; i < scan.segmentCount; ++i)
+        if (scan.segments[i].p_type == PT_GNU_EH_FRAME) {
+            h = reinterpret_cast<const unsigned char*>(scan.base + scan.segments[i].p_vaddr);
+            indexSize = scan.segments[i].p_filesz;
+        }
 
     // The FDE through .eh_frame_hdr's sorted table (version 1, the usual
     // encodings: PC-relative eh_frame pointer, udata4 count, datarel sdata4 pairs).
-    const auto* h = scan.index;
     const auto s32 = [](const unsigned char* p) { int32_t v; std::memcpy(&v, p, 4); return v; };
-    if (h[0] != 1 || h[1] != 0x1b || h[2] != 0x03 || h[3] != 0x3b) return Result::notFound;
+    if (!h || indexSize < 12 || h[0] != 1 || h[1] != 0x1b || h[2] != 0x03 || h[3] != 0x3b) return Result::notFound;
+    const size_t entries = uint32_t(s32(h + 8));
+    if (entries > (indexSize - 12) / 8) return Result::notFound;
     const auto target = reinterpret_cast<intptr_t>(scan.code) - reinterpret_cast<intptr_t>(h);
     const auto* table = h + 12;
-    size_t low = 0, high = uint32_t(s32(h + 8));
+    size_t low = 0, high = entries;
     unsigned char* fde = nullptr;
     while (low < high) {
         const auto mid = (low + high) / 2;
@@ -179,36 +205,23 @@ inline Result install() {
         if (start < target) low = mid + 1; else high = mid;
     }
     // Its PC-relative 4-byte start must point back at the callback.
-    if (!fde || fde + 8 + s32(fde + 8) != scan.code) return Result::notFound;
+    if (!fde || !inside(fde, 16, PT_LOAD) || fde + 8 + s32(fde + 8) != scan.code) return Result::notFound;
     uint32_t range;
     std::memcpy(&range, fde + 12, 4);
     if (range != (scan.repaired ? repairedRange : stockRange)) return Result::notFound;
     if (scan.repaired) return Result::alreadyApplied;
 
-    const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-    const auto region = [&](const void* at, size_t size, int protection) {
-        const auto first = reinterpret_cast<uintptr_t>(at) & ~(page - 1);
-        const auto last = (reinterpret_cast<uintptr_t>(at) + size + page - 1) & ~(page - 1);
-        return mprotect(reinterpret_cast<void*>(first), last - first, protection) == 0;
-    };
-    // Unwind range first, so the guard is covered before it is reachable.
-    if (!region(fde + 12, 4, PROT_READ | PROT_WRITE)) return Result::protectFailed;
-    std::memcpy(fde + 12, &repairedRange, 4);
-    if (!region(fde + 12, 4, PROT_READ)) _exit(127);
-    // Then the guard in the padding, then the entry. Stay executable while
-    // writing where the system allows it: other threads may run nearby code.
-    const bool executable = region(scan.code, repairedCallback.size(), PROT_READ | PROT_WRITE | PROT_EXEC);
-    if (!executable && !region(scan.code, repairedCallback.size(), PROT_READ | PROT_WRITE)) {
-        if (!region(fde + 12, 4, PROT_READ | PROT_WRITE)) _exit(127);
-        std::memcpy(fde + 12, &stockRange, 4);
-        if (!region(fde + 12, 4, PROT_READ)) _exit(127);
-        return Result::protectFailed;
-    }
-    std::memcpy(scan.code + guardOffset, repairedCallback.data() + guardOffset, repairedCallback.size() - guardOffset);
-    std::memcpy(scan.code, repairedCallback.data(), entrySize);
-    __builtin___clear_cache(reinterpret_cast<char*>(scan.code), reinterpret_cast<char*>(scan.code) + repairedCallback.size());
-    if (!region(scan.code, repairedCallback.size(), PROT_READ | PROT_EXEC) && !executable) _exit(127);
-    return Result::applied;
+    // Unwind range first, so the guard is covered before it is reachable; then
+    // the guard in the padding; the entry last, as one store.
+    const auto guardSize = repairedCallback.size() - guardOffset;
+    if (!codePatch::write(fde + 12, &repairedRange, 4)) return Result::writeFailed;
+    if (codePatch::write(scan.code + guardOffset, repairedCallback.data() + guardOffset, guardSize) &&
+        codePatch::write(scan.code, repairedCallback.data(), entrySize)) return Result::applied;
+    // Undo. Should a write fail here as well, what remains is unreachable
+    // padding and an unwind range that also covers it: still correct.
+    codePatch::write(scan.code + guardOffset, stockCallback.data() + guardOffset, guardSize);
+    codePatch::write(fde + 12, &stockRange, 4);
+    return Result::writeFailed;
 #else
     return Result::notFound;
 #endif

@@ -5,11 +5,9 @@
 #include <cstring>
 #include <cerrno>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <spawn.h>
-#include <dlfcn.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -22,15 +20,18 @@
 #include <cstdlib>
 extern char **environ;
 namespace vrProfile {
+// Closing the socket ends the lease; a --lease helper then restores and exits.
 struct Lease {
     int socket=-1;pid_t child=-1;
     ~Lease(){if(socket>=0)close(socket);if(child>0){while(waitpid(child,nullptr,0)<0&&errno==EINTR){}}}
 };
+// Joins the launcher's service for this device, named by the session endpoint.
 inline std::shared_ptr<Lease> join(dev_t device){
+    const auto address=vrProfile::address(device);
+    if(!address.size)return {};
     int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if(fd<0)return {};
-    auto address=vrProfile::address(getuid(),device);
-    int result=connect(fd,reinterpret_cast<sockaddr*>(&address.value),address.size);
+    int result=connect(fd,reinterpret_cast<const sockaddr*>(&address.value),address.size);
     if(result&&errno!=EINPROGRESS){close(fd);return {};}
     pollfd ready{fd,POLLIN,0};char status='E';ucred peer{};socklen_t length=sizeof(peer);
     if(poll(&ready,1,2000)<=0||getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length)||peer.uid!=getuid()||recv(fd,&status,1,0)!=1||status!='A'){
@@ -38,7 +39,6 @@ inline std::shared_ptr<Lease> join(dev_t device){
     }
     auto lease=std::make_shared<Lease>();lease->socket=fd;return lease;
 }
-static void libraryAnchor(){}
 inline std::shared_ptr<void> acquire(unsigned renderMajor,unsigned renderMinor){
     if(const char*v=getenv("MUXLESS_VR_PROFILE"))if(!strcmp(v,"0"))return {};
     namespace fs=std::filesystem;
@@ -58,11 +58,7 @@ inline std::shared_ptr<void> acquire(unsigned renderMajor,unsigned renderMinor){
         std::string table((std::istreambuf_iterator<char>(file)),{});
         if(parse(table).vr<0){std::fputs("Muxless VR profile: driver exposes no named VR mode; unchanged\n",stderr);return {};}
         if(auto previous=join(device)){leases[device]=previous;return previous;}
-        Dl_info info{};
-        if(!dladdr(reinterpret_cast<void*>(&libraryAnchor),&info)||!info.dli_fname)return {};
-        auto helper=fs::path(info.dli_fname).parent_path()/"muxless-vr-profile";
-        struct stat st{};
-        if(stat(helper.c_str(),&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||!(st.st_mode&S_ISUID)||(st.st_mode&0022)){
+        if(!helperTrusted()){
             std::fputs("Muxless VR profile: VR mode is available but native helper needs installer authorization\n",stderr);return {};
         }
         int render=open((fs::path("/dev/dri")/name).c_str(),O_RDWR|O_CLOEXEC);
@@ -81,9 +77,8 @@ inline std::shared_ptr<void> acquire(unsigned renderMajor,unsigned renderMinor){
             result=posix_spawn_file_actions_adddup2(&actions,childSocket,0);
             if(!result)result=posix_spawn_file_actions_adddup2(&actions,renderCopy,3);
             if(!result){
-                std::string executable=helper.string();
-                char*args[]={const_cast<char*>(executable.c_str()),const_cast<char*>("--lease"),nullptr};
-                result=posix_spawn(&lease->child,executable.c_str(),&actions,nullptr,args,environ);
+                char*args[]={const_cast<char*>(helperPath),const_cast<char*>("--lease"),nullptr};
+                result=posix_spawn(&lease->child,helperPath,&actions,nullptr,args,environ);
             }
             posix_spawn_file_actions_destroy(&actions);
         }
@@ -92,15 +87,14 @@ inline std::shared_ptr<void> acquire(unsigned renderMajor,unsigned renderMinor){
         pollfd ready{lease->socket,POLLIN,0};char status='E';
         if(poll(&ready,1,2000)<=0||recv(lease->socket,&status,1,0)!=1||status!='A'){
             lease.reset();
-            if(status=='B')for(int i=0;i<20;i++){
+            // Another service holds this GPU; the launcher's may still be binding.
+            if(status=='B'&&address(device).size)for(int i=0;i<20;i++){
                 if(auto existing=join(device)){leases[device]=existing;return existing;}
                 usleep(10000);
             }
             std::fprintf(stderr,"Muxless VR profile: automatic selection unavailable (%c)\n",status);return {};
         }
-        // The helper's short-lived parent has detached the unprivileged service.
-        while(waitpid(lease->child,nullptr,0)<0&&errno==EINTR){}
-        lease->child=-1;
+        // The helper serves this socket alone and exits after the lease closes.
         leases[device]=lease;return lease;
     }catch(const std::exception&e){std::fprintf(stderr,"Muxless VR profile: %s\n",e.what());return {};}
 }

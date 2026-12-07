@@ -13,14 +13,15 @@
 // in the file, so the manager can restore an assembly that an earlier release
 // edited on disk.
 
+#include "code_patch.hpp"
 #include "file_repair.hpp"
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
 #include <iterator>
 #include <link.h>
-#include <sys/mman.h>
-#include <unistd.h>
+#include <string>
+#include <vector>
 
 namespace steamvrRoomSetup {
 
@@ -173,23 +174,32 @@ inline const char* describe(Result result) {
     case Result::applied: return "applied";
     case Result::alreadyApplied: return "already-applied";
     case Result::notFound: return "not-found (Quit changed or fixed; repair inactive)";
-    case Result::failed: return "failed (Mono interface or memory protection; repair inactive)";
+    case Result::failed: return "failed (Mono interface or memory write; repair inactive)";
     }
     return "unknown";
 }
 
 // Repairs the loaded Assembly-CSharp inside the running Room Setup, before
-// Mono first compiles Util.Quit. Returns pending until Mono has loaded it.
+// Mono first compiles Util.Quit or a caller that could inline it. Returns
+// pending until Mono has loaded the assembly. The callers are button handlers,
+// which first run well after SteamVR's client creates its Vulkan instance,
+// where this repair lands at the latest.
 inline Result install() {
-    std::string path;
+    // Unity's Mono runtime, whatever its build calls it (libmono.so, libmonobdwgc-2.0.so).
+    std::vector<std::string> candidates;
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* out) {
         const std::string_view name(info->dlpi_name ? info->dlpi_name : "");
-        if (name.size() < 11 || name.substr(name.size() - 11) != "/libmono.so") return 0;
-        *static_cast<std::string*>(out) = std::string(name);
-        return 1;
-    }, &path);
-    if (path.empty()) return Result::pending;
-    void* mono = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        if (name.substr(name.rfind('/') + 1).rfind("libmono", 0) == 0)
+            static_cast<std::vector<std::string>*>(out)->emplace_back(name);
+        return 0;
+    }, &candidates);
+    void* mono = nullptr;
+    for (const auto& path : candidates) {
+        mono = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        if (mono && dlsym(mono, "mono_assembly_foreach")) break;
+        if (mono) dlclose(mono);
+        mono = nullptr;
+    }
     if (!mono) return Result::pending;
     struct Api {
         void (*foreach)(void (*)(void*, void*), void*);
@@ -213,7 +223,9 @@ inline Result install() {
     }, &api);
     if (!api.found) return Result::pending;
 
-    std::ifstream file(api.filename(api.found), std::ios::binary);
+    const char* filename = api.filename(api.found);
+    if (!filename) return Result::failed;
+    std::ifstream file(filename, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     Method m;
     if (!resolve(bytes, m)) return Result::notFound;
@@ -222,13 +234,8 @@ inline Result install() {
     if (!body) return Result::failed;
     if (!std::memcmp(body, m.repaired.data(), m.repaired.size())) return Result::alreadyApplied;
     if (std::memcmp(body, m.stock.data(), m.stock.size())) return Result::notFound;
-    // Image data, never code: a read-only file mapping becomes private and writable.
-    const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-    const auto first = reinterpret_cast<uintptr_t>(body) & ~(page - 1);
-    const auto last = (reinterpret_cast<uintptr_t>(body) + m.repaired.size() + page - 1) & ~(page - 1);
-    if (mprotect(reinterpret_cast<void*>(first), last - first, PROT_READ | PROT_WRITE)) return Result::failed;
-    std::memcpy(body, m.repaired.data(), m.repaired.size());
-    return Result::applied;
+    // Image data in a private mapping or a heap copy; a write never reaches the file.
+    return codePatch::write(body, m.repaired.data(), m.repaired.size()) ? Result::applied : Result::failed;
 }
 
 }  // namespace steamvrRoomSetup

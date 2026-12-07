@@ -19,7 +19,7 @@ chmod +x Muxless-VR-Bridge-0.3-x86_64.AppImage
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --install
 ```
 
-Installation checks dependencies, installs the bridge for your user, and configures SteamVR’s launch option in existing Steam profiles. If SteamVR has yet to appear in a Steam profile, the installer prints the launch option to put in **SteamVR → Properties → Launch Options**. If the GPU advertises a VR power profile, the installer asks once for administrator approval to authorize the [profile helper](runtime/README.md).
+Installation checks dependencies, installs the bridge for your user, and configures SteamVR’s launch option in existing Steam profiles. If SteamVR has yet to appear in a Steam profile, the installer prints the launch option to put in **SteamVR → Properties → Launch Options**. If the GPU advertises a VR power profile, the installer asks once for administrator approval to install the [profile helper](runtime/README.md) in `/usr/local/libexec/muxless-vr-bridge/`. An installation with a different `WMR_BRIDGE_PREFIX` or `XDG_DATA_HOME` is refused until the earlier one is uninstalled with its own settings.
 
 Start Steam on the discrete GPU:
 
@@ -162,7 +162,7 @@ Close SteamVR and fully quit Steam, then run:
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --uninstall
 ```
 
-The schema-1 removal protocol supports uninstalling across package versions. It removes owned files and the bridge’s SteamVR launch wrapper, preserves modified files, logs and calibration, and does not require Oasis or a working GPU. New versions retain the same receipt location and allowed file layout so older uninstallers can remove them. See [the removal protocol](shim/appimage/REMOVAL-PROTOCOL.md).
+The schema-1 removal protocol supports uninstalling across package versions. It removes owned files and the bridge’s SteamVR launch wrapper, restores a launch option that still holds exactly what the installer wrote to its earlier value, preserves modified files, logs and calibration, and does not require Oasis or a working GPU. If the installer placed the VR profile helper, uninstall asks for administrator approval once more to remove it; if declined, it prints the command that removes it. A Steam profile or `openvrpaths.vrpath` that cannot be parsed is left untouched and named, unless it still starts the bridge, in which case nothing is changed. New versions retain the same receipt location and allowed file layout so older uninstallers can remove them. See [the removal protocol](shim/appimage/REMOVAL-PROTOCOL.md).
 
 ## Build from source
 
@@ -182,7 +182,7 @@ To build the distributable AppImage, install Python 3 and rootless Podman. Uncac
 ./shim/appimage/build.sh
 ```
 
-The build verifies its pinned inputs and compiles against glibc 2.28 with static C++ runtimes. The AppImage and its SHA-256 sidecar are written to `shim/dist/` using `shim/VERSION` in the existing filename format. The bridge uses the host Vulkan stack and libdrm. The diagnostic probe also uses the Wayland client library. The packaged target is native Steam on x86-64 glibc Linux.
+The build verifies its pinned inputs, installs exact package versions in the container, and compiles against glibc 2.28 with static C++ runtimes. The image filesystem uses `SOURCE_DATE_EPOCH` (default: the last commit time) for its timestamps. appimagetool is cached, hash-checked, in `${XDG_CACHE_HOME:-~/.cache}/muxless-vr-bridge/`. The AppImage and its SHA-256 sidecar are written to `shim/dist/` using `shim/VERSION` in the existing filename format. The bridge uses the host Vulkan stack and libdrm. The diagnostic probe also uses the Wayland client library. The packaged target is native Steam on x86-64 glibc Linux.
 
 Run `./shim/appimage/build.sh --payload-only` to build the same portable libraries and executables in `shim/build-portable/` without assembling the AppImage.
 

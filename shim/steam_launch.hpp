@@ -77,6 +77,18 @@ inline size_t executable(const std::vector<Token>& list) {
     if(i==list.size()) throw std::runtime_error("Missing command in SteamVR launch options");
     return i;
 }
+// Removes every bridge token (and a --command/-- that follows it), matched as
+// the shell would read it, so any quoting install used is recognized.
+inline std::string remove(const std::string& text,const std::string& launcher) {
+    auto list=tokens(text);std::string cleaned=text;
+    for(size_t i=list.size();i-->0;) if(list[i].value==launcher) {
+        size_t end=list[i].end;
+        if(i+1<list.size()&&(list[i+1].value=="--command"||list[i+1].value=="--")) end=list[i+1].end;
+        if(end<cleaned.size()&&cleaned[end]==' ') ++end;
+        cleaned.erase(list[i].begin,end-list[i].begin);
+    }
+    return cleaned;
+}
 inline bool installed(const std::string& text,const std::string& launcher) {
     auto list=tokens(text);size_t commands=0,owned=0;
     for(const auto& t:list) { commands+=t.value=="%command%";owned+=t.value==launcher; }
@@ -99,13 +111,7 @@ inline std::string configure(const std::string& text,const std::string& launcher
     }
     for(size_t i=placeholder+1;i<list.size();++i) if(list[i].value==launcher)
         throw std::runtime_error("Bridge appears in application arguments; configure its position manually");
-    std::string cleaned=text;
-    for(size_t i=placeholder;i-->0;) if(list[i].value==launcher) {
-        size_t end=list[i].end;
-        if(i+1<placeholder&&(list[i+1].value=="--command"||list[i+1].value=="--")) end=list[i+1].end;
-        if(end<cleaned.size()&&cleaned[end]==' ') ++end;
-        cleaned.erase(list[i].begin,end-list[i].begin);
-    }
+    std::string cleaned=remove(text,launcher);
     auto remaining=tokens(cleaned);
     auto command=executable(remaining);
     cleaned.insert(remaining[command].begin,quote(launcher)+" ");

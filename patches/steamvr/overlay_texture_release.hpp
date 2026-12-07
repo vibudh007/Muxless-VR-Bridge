@@ -8,15 +8,15 @@
 // (SIGSEGV), so the web helper crashes after a game exits in VR. Each matched
 // site loads that pointer as the free's argument; the repair loads and clears
 // it in one step, and the native code already skips or re-creates a null one.
+//
+// The layer installs it at the web helper's first Vulkan instance. Overlay
+// textures exist only after SteamVR's client creates its instance, so no
+// thread can be executing the sites while they are rewritten.
 
-#include <algorithm>
-#include <cstdint>
+#include "code_patch.hpp"
 #include <cstdio>
-#include <cstring>
 #include <link.h>
 #include <string_view>
-#include <sys/mman.h>
-#include <unistd.h>
 
 namespace overlayTextureRelease {
 
@@ -73,22 +73,12 @@ inline bool install() {
             return 1;
         }, &search);
 
-        const long pageSize = sysconf(_SC_PAGESIZE);
-        if (search.count != total || pageSize <= 0) return false;
-        const auto page = static_cast<uintptr_t>(pageSize);
-        const auto mask = ~(page - 1);
-        const auto first = reinterpret_cast<uintptr_t>(search.found[0]) & mask;
-        void* relay = MAP_FAILED;
-        constexpr int noReplace = 0x100000;
-        for (uintptr_t step = 0x10000; step < 0x10000000 && relay == MAP_FAILED; step += 0x10000) {
-            auto* hint = reinterpret_cast<void*>(first + step);
-            relay = mmap(hint, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | noReplace, -1, 0);
-            if (relay != MAP_FAILED && relay != hint) { munmap(relay, page); return false; }
-        }
-        if (relay == MAP_FAILED) return false;
+        if (search.count != total) return false;
+        auto* stubs = static_cast<unsigned char*>(codePatch::nearPage(reinterpret_cast<uintptr_t>(search.found[0])));
+        if (!stubs) return false;
+        const auto page = codePatch::pageSize();
 
         // Per register: xor esi,esi; xchg rsi,[reg+0x580]; ret.
-        auto* stubs = static_cast<unsigned char*>(relay);
         for (size_t i = 0; i < 2; ++i) {
             auto* stub = stubs + 16 * i;
             stub[0] = 0x31; stub[1] = 0xf6;
@@ -96,27 +86,27 @@ inline bool install() {
             stub[3] = 0x87;
             stub[9] = 0xc3;
         }
-        if (mprotect(relay, page, PROT_READ | PROT_EXEC)) { munmap(relay, page); return false; }
+        if (mprotect(stubs, page, PROT_READ | PROT_EXEC)) { munmap(stubs, page); return false; }
 
-        for (size_t i = 0; i < total; ++i) {
-            auto* site = search.found[i];
+        // call stub; nop. On a failed write, earlier sites get their load back.
+        size_t done = 0;
+        for (; done < total; ++done) {
+            auto* site = search.found[done];
             auto* stub = stubs + (site[0] == 0x49 ? 0 : 16);
             unsigned char call[7]{0xe8, 0, 0, 0, 0, 0x66, 0x90};
             const auto offset = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stub) -
                                                    (reinterpret_cast<uintptr_t>(site) + 5));
             std::memcpy(call + 1, &offset, sizeof(offset));
-            const auto start = reinterpret_cast<uintptr_t>(site) & mask;
-            const auto length = ((reinterpret_cast<uintptr_t>(site) + sizeof(call) + page - 1) & mask) - start;
-            auto* region = reinterpret_cast<void*>(start);
-            // Keep the page executable while writing where the system allows it.
-            if (mprotect(region, length, PROT_READ | PROT_WRITE | PROT_EXEC) &&
-                mprotect(region, length, PROT_READ | PROT_WRITE)) {
-                if (!i) munmap(relay, page);  // Sites already repaired keep their relay.
-                return false;
+            if (!codePatch::write(site, call, sizeof(call))) break;
+        }
+        if (done < total) {
+            bool restored = true;
+            while (done--) {
+                const auto& load = sites[search.found[done][0] == 0x49 ? 0 : 1].load;
+                restored &= codePatch::write(search.found[done], load.data(), load.size());
             }
-            std::memcpy(site, call, sizeof(call));
-            __builtin___clear_cache(site, site + sizeof(call));
-            if (mprotect(region, length, PROT_READ | PROT_EXEC)) _exit(127);
+            if (restored) munmap(stubs, page);  // Otherwise a site still calls it.
+            return false;
         }
         std::fputs("STEAMWEBHELPER_OVERLAY_TEXTURE release guard installed\n", stderr);
         return true;

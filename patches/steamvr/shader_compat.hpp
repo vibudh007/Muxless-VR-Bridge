@@ -5,21 +5,27 @@
 //
 // Recognized structurally, not by version: a vertex shader that stores to the
 // BuiltIn Layer output a 32-bit integer loaded through one access chain into a
-// Uniform variable at set 0, binding 0, which nothing else references. The
-// variant writes layer 0 instead. Pipelines whose layout does provide that
+// Uniform Block variable at set 0, binding 0, which nothing else references.
+// The variant writes layer 0 instead and no longer declares that variable, so
+// it uses nothing the layout lacks. Pipelines whose layout does provide that
 // vertex uniform keep the original module.
 static bool diagnosticUnlitVariant(const VkShaderModuleCreateInfo *ci,
                                    std::vector<uint32_t> &words) {
   enum : uint32_t { Source = 3, Name = 5, MemberName = 6, String = 7, Line = 8,
-                    EntryPoint = 15, TypeInt = 21, Constant = 43, Function = 54,
-                    Variable = 59, Load = 61, Store = 62, AccessChain = 65,
-                    Decorate = 71, MemberDecorate = 72, CopyObject = 83 };
+                    EntryPoint = 15, TypeInt = 21, TypePointer = 32, Constant = 43,
+                    Function = 54, Variable = 59, Load = 61, Store = 62,
+                    AccessChain = 65, Decorate = 71, MemberDecorate = 72,
+                    CopyObject = 83 };
   if (ci->codeSize % 4 || ci->codeSize < 20 || ci->pCode[0] != 0x07230203)
     return false;
   const uint32_t *code = ci->pCode;
   const size_t size = ci->codeSize / 4, bound = code[3];
-  std::vector<uint8_t> layer(bound), binding0(bound), set0(bound), uniform(bound),
+  // Real modules number their IDs densely; this also bounds the tables below.
+  if (bound > size)
+    return false;
+  std::vector<uint8_t> layer(bound), binding0(bound), set0(bound), block(bound),
       int32(bound);
+  std::vector<uint32_t> pointee(bound), uniformType(bound);
   std::vector<size_t> loads(bound), chains(bound);
   size_t function = 0, store = 0;
   bool vertex = false;
@@ -31,6 +37,8 @@ static bool diagnosticUnlitVariant(const VkShaderModuleCreateInfo *ci,
     const uint32_t *w = code + pos;
     if (op == EntryPoint && count > 1 && w[1] == 0) // Vertex
       vertex = true;
+    if (op == Decorate && count == 3 && id(w[1]))
+      block[w[1]] |= w[2] == 2; // Block, not the storage-buffer BufferBlock
     if (op == Decorate && count == 4 && id(w[1])) {
       layer[w[1]] |= w[2] == 11 && w[3] == 9; // BuiltIn Layer
       binding0[w[1]] |= w[2] == 33 && w[3] == 0;
@@ -38,8 +46,10 @@ static bool diagnosticUnlitVariant(const VkShaderModuleCreateInfo *ci,
     }
     if (op == TypeInt && count == 4 && id(w[1]))
       int32[w[1]] = w[2] == 32;
-    if (op == Variable && count >= 4 && id(w[2]))
-      uniform[w[2]] = w[3] == 2; // StorageClass Uniform
+    if (op == TypePointer && count == 4 && id(w[1]) && id(w[3]))
+      pointee[w[1]] = w[3];
+    if (op == Variable && count >= 4 && id(w[2]) && w[3] == 2) // StorageClass Uniform
+      uniformType[w[2]] = w[1];
     if (op == Load && count == 4 && id(w[2]))
       loads[w[2]] = pos;
     if (op == AccessChain && count >= 5 && id(w[2]))
@@ -62,7 +72,8 @@ static bool diagnosticUnlitVariant(const VkShaderModuleCreateInfo *ci,
   if (!chain)
     return false;
   const uint32_t buffer = code[chain + 3];
-  if (!id(buffer) || !uniform[buffer] || !binding0[buffer] || !set0[buffer])
+  if (!id(buffer) || !binding0[buffer] || !set0[buffer] || !id(uniformType[buffer]) ||
+      !block[pointee[uniformType[buffer]]])
     return false;
   // The buffer and the chain must have no other use. Literal words that
   // happen to equal an ID only make this stricter.
@@ -77,11 +88,40 @@ static bool diagnosticUnlitVariant(const VkShaderModuleCreateInfo *ci,
   }
   if (uses != 4) // Each defined once, the buffer chained once, the chain loaded once.
     return false;
-  words.assign(code, code + size);
-  const uint32_t zero = words[3]++;
-  words[load] = (4u << 16) | CopyObject;
-  words[load + 3] = zero;
-  words.insert(words.begin() + function, {(4u << 16) | Constant, code[load + 1], zero, 0});
+
+  // Copy the module with a new constant 0 before the first function, the
+  // load replaced by a copy of it, and the buffer's variable, access chain,
+  // name, decorations and entry-point interface entry left out.
+  const uint32_t zero = uint32_t(bound);
+  words.assign(code, code + 5);
+  words[3] = zero + 1;
+  for (size_t pos = 5; pos < size;) {
+    const uint32_t *w = code + pos;
+    const uint32_t count = w[0] >> 16, op = w[0] & 0xffff;
+    pos += count;
+    if (w == code + function)
+      words.insert(words.end(), {(4u << 16) | Constant, code[load + 1], zero, 0});
+    if (w == code + chain || (op == Variable && w[2] == buffer) ||
+        ((op == Name || op == Decorate) && w[1] == buffer))
+      continue;
+    if (w == code + load) {
+      words.insert(words.end(), {(4u << 16) | CopyObject, w[1], w[2], zero});
+    } else if (op == EntryPoint) {
+      // Model, function, then the name: words up to one holding its NUL byte.
+      uint32_t interface = 3;
+      while (interface < count && (w[interface] & 0xff) && (w[interface] & 0xff00) &&
+             (w[interface] & 0xff0000) && (w[interface] & 0xff000000))
+        ++interface;
+      const size_t start = words.size();
+      words.insert(words.end(), w, w + std::min(interface + 1, count));
+      for (uint32_t i = interface + 1; i < count; i++)
+        if (w[i] != buffer)
+          words.push_back(w[i]);
+      words[start] = uint32_t(words.size() - start) << 16 | EntryPoint;
+    } else {
+      words.insert(words.end(), w, w + count);
+    }
+  }
   return true;
 }
 
@@ -90,9 +130,10 @@ struct DiagnosticShaderDevice {
   std::unordered_map<VkPipelineLayout, bool> pipelineUniform;
   std::unordered_map<VkShaderModule, VkShaderModule> variants;
 };
-static std::mutex diagnosticShaderMutex;
-static std::unordered_map<VkDevice, DiagnosticShaderDevice>
-    diagnosticShaderDevices;
+// Never destroyed: Vulkan calls can arrive while the process exits.
+static std::mutex &diagnosticShaderMutex = *new std::mutex;
+static auto &diagnosticShaderDevices =
+    *new std::unordered_map<VkDevice, DiagnosticShaderDevice>;
 static VKAPI_ATTR VkResult VKAPI_CALL diagnosticCreateSetLayout(
     VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci,
     const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
@@ -164,17 +205,24 @@ diagnosticCreateShader(VkDevice d, const VkShaderModuleCreateInfo *ci,
   auto result = fn(d, ci, a, out);
   if (result != VK_SUCCESS)
     return result;
-  std::vector<uint32_t> words;
-  if (diagnosticUnlitVariant(ci, words)) {
-    VkShaderModuleCreateInfo local = *ci;
-    local.codeSize = words.size() * 4;
-    local.pCode = words.data();
-    VkShaderModule variant = VK_NULL_HANDLE;
-    auto secondary = fn(d, &local, a, &variant);
-    if (secondary == VK_SUCCESS) {
-      std::lock_guard<std::mutex> lock(diagnosticShaderMutex);
-      diagnosticShaderDevices[d].variants[*out] = variant;
+  // Without memory for the variant, the original module is used unchanged.
+  try {
+    std::vector<uint32_t> words;
+    if (diagnosticUnlitVariant(ci, words)) {
+      VkShaderModuleCreateInfo local = *ci;
+      local.codeSize = words.size() * 4;
+      local.pCode = words.data();
+      VkShaderModule variant = VK_NULL_HANDLE;
+      if (fn(d, &local, a, &variant) == VK_SUCCESS) {
+        try {
+          std::lock_guard<std::mutex> lock(diagnosticShaderMutex);
+          diagnosticShaderDevices[d].variants[*out] = variant;
+        } catch (const std::bad_alloc &) {
+          s->destroyShader(d, variant, a);
+        }
+      }
     }
+  } catch (const std::bad_alloc &) {
   }
   return result;
 }

@@ -55,4 +55,6 @@ cxx=${CXX:-c++}
 "$cxx" "${flags[@]}" shim/launcher.cpp "${filesystem[@]}" -o "$out/wmr-gpu-bridge"
 "$cxx" "${flags[@]}" shim/appimage/manager.cpp -ldl "${filesystem[@]}" -o "$out/muxless-vr-bridge-manager"
 "$cxx" "${flags[@]}" shim/appimage/probe.cpp -lvulkan -lwayland-client -o "$out/muxless-vr-bridge-probe"
-"$cxx" "${flags[@]}" runtime/profile_helper.cpp "${filesystem[@]}" -o "$out/muxless-vr-profile"
+# The helper runs setuid root; build it hardened whatever the distribution defaults.
+hardened=(-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE -pie -Wl,-z,relro,-z,now)
+"$cxx" "${flags[@]}" "${hardened[@]}" runtime/profile_helper.cpp "${filesystem[@]}" -o "$out/muxless-vr-profile"

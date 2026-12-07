@@ -18,13 +18,25 @@
 #include "room_setup_exit.hpp"
 namespace {
 struct Instance {VkInstance handle;PFN_vkGetInstanceProcAddr gipa;};
-struct Device {PFN_vkGetDeviceProcAddr gdpa;PFN_vkCreateDescriptorPool createPool;PFN_vkDestroyDevice destroy;std::shared_ptr<DescriptorArena> arena{};std::shared_ptr<TransferRing> ring{};};
+// The next layer's functions the transfer-ring hooks call, resolved once per
+// device. An extension alias is resolved by its own name: [core, KHR].
+struct RingCalls {
+ PFN_vkCreateBuffer createBuffer;PFN_vkBindBufferMemory bindBuffer;PFN_vkMapMemory map;PFN_vkDestroyBuffer destroyBuffer;PFN_vkUnmapMemory unmap;PFN_vkFreeMemory freeMemory;
+ PFN_vkAllocateCommandBuffers allocateCommands;PFN_vkFreeCommandBuffers freeCommands;PFN_vkResetCommandBuffer resetCommands;PFN_vkResetCommandPool resetCommandPool;PFN_vkDestroyCommandPool destroyCommandPool;
+ PFN_vkBeginCommandBuffer begin;PFN_vkEndCommandBuffer end;PFN_vkCmdCopyBuffer copy;PFN_vkCmdCopyBufferToImage image;PFN_vkCmdExecuteCommands execute;
+ PFN_vkQueueSubmit submit;PFN_vkCreateFence createFence;PFN_vkDestroyFence destroyFence;
+ PFN_vkQueueSubmit2 submit2[2];PFN_vkCmdCopyBuffer2 copy2[2];PFN_vkCmdCopyBufferToImage2 image2[2];
+};
+struct Device {VkDevice handle;PFN_vkGetDeviceProcAddr gdpa;PFN_vkCreateDescriptorPool createPool;PFN_vkDestroyDevice destroy;std::shared_ptr<DescriptorArena> arena;std::shared_ptr<TransferRing> ring;RingCalls next{};};
 struct Pool {uint32_t limit=0;uint64_t live=0,allocations=0,frees=0,resets=0;};
 struct Usage {std::mutex lock;std::unordered_map<VkDescriptorPool,Pool>pools;std::unordered_map<VkDescriptorSet,VkDescriptorPool>sets;};
-std::unordered_map<void*,std::shared_ptr<Usage>> usage;
-std::mutex mutex;
-std::unordered_map<void*,Instance> instances;
-std::unordered_map<void*,Device> devices;
+// Never destroyed: Vulkan calls can arrive while the process exits. A device's
+// entry is stable until vkDestroyDevice, which Vulkan orders after its last use.
+auto&mutex=*new std::mutex;
+auto&usage=*new std::unordered_map<void*,std::shared_ptr<Usage>>;
+auto&instances=*new std::unordered_map<void*,Instance>;
+auto&devices=*new std::unordered_map<void*,std::unique_ptr<Device>>;
+// Queues and command buffers share their device's dispatch key.
 template<class T> void* key(T h){return *reinterpret_cast<void**>(h);}
 const std::string&processName(){
  static const std::string name=[](){
@@ -52,12 +64,12 @@ bool patchSelected(const char*filename){return inCompositor()&&configured(filena
 // SteamVR's client library creates another after; repair at the first one
 // that finds it loaded.
 void repairRoomSetup(){
- static std::mutex lock;static bool settled=false;
+ static auto&lock=*new std::mutex;static bool settled=false,waiting=false;
  std::lock_guard<std::mutex>guard(lock);
  if(settled||processName()!="steamvr_room_setup"||!configured("room-setup-exit.enabled"))return;
  const auto result=steamvrRoomSetup::install();
- if(result==steamvrRoomSetup::Result::pending)return;
- settled=true;
+ if(result==steamvrRoomSetup::Result::pending&&std::exchange(waiting,true))return;
+ settled=result!=steamvrRoomSetup::Result::pending;
  std::fprintf(stderr,"STEAMVR_PATCHES room_setup_exit=%s\n",steamvrRoomSetup::describe(result));
 }
 bool descriptorEnabled(){
@@ -74,11 +86,11 @@ bool observerEnabled(){
  return enabled;
 }
 Instance instanceFor(VkPhysicalDevice h){std::lock_guard<std::mutex>lock(mutex);return instances.at(key(h));}
-Device deviceFor(VkDevice h){std::lock_guard<std::mutex>lock(mutex);return devices.at(key(h));}
+template<class T> Device&deviceFor(T h){std::lock_guard<std::mutex>lock(mutex);return *devices.at(key(h));}
 std::shared_ptr<Usage> usageFor(VkDevice d){std::lock_guard<std::mutex>lock(mutex);auto&u=usage[key(d)];if(!u)u=std::make_shared<Usage>();return u;}
 #include "shader_adapter.hpp"
 VKAPI_ATTR VkResult VKAPI_CALL createPool(VkDevice d,const VkDescriptorPoolCreateInfo*c,const VkAllocationCallbacks*a,VkDescriptorPool*out){
- auto ds=deviceFor(d);auto result=ds.createPool(d,c,a,out);
+ auto&ds=deviceFor(d);auto result=ds.createPool(d,c,a,out);
  if(result==VK_SUCCESS&&ds.arena){try{ds.arena->track(*out,*c,a);}catch(const std::bad_alloc&){reinterpret_cast<PFN_vkDestroyDescriptorPool>(ds.gdpa(d,"vkDestroyDescriptorPool"))(d,*out,a);*out=VK_NULL_HANDLE;return VK_ERROR_OUT_OF_HOST_MEMORY;}}
  if(!observerEnabled())return result;
  if(result==VK_SUCCESS){auto u=usageFor(d);std::lock_guard<std::mutex>lock(u->lock);u->pools[*out].limit=c->maxSets;
@@ -87,9 +99,9 @@ VKAPI_ATTR VkResult VKAPI_CALL createPool(VkDevice d,const VkDescriptorPoolCreat
  }return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice d,const VkDescriptorSetAllocateInfo*c,VkDescriptorSet*out){
- if(!observerEnabled()){auto ds=deviceFor(d);return ds.arena?ds.arena->allocate(c,out):reinterpret_cast<PFN_vkAllocateDescriptorSets>(ds.gdpa(d,"vkAllocateDescriptorSets"))(d,c,out);}
+ if(!observerEnabled()){auto&ds=deviceFor(d);return ds.arena?ds.arena->allocate(c,out):reinterpret_cast<PFN_vkAllocateDescriptorSets>(ds.gdpa(d,"vkAllocateDescriptorSets"))(d,c,out);}
  auto u=usageFor(d);uint64_t before=0;{std::lock_guard<std::mutex>lock(u->lock);before=u->pools[c->descriptorPool].live;}
- auto ds=deviceFor(d);auto result=ds.arena?ds.arena->allocate(c,out):reinterpret_cast<PFN_vkAllocateDescriptorSets>(ds.gdpa(d,"vkAllocateDescriptorSets"))(d,c,out);
+ auto&ds=deviceFor(d);auto result=ds.arena?ds.arena->allocate(c,out):reinterpret_cast<PFN_vkAllocateDescriptorSets>(ds.gdpa(d,"vkAllocateDescriptorSets"))(d,c,out);
  {std::lock_guard<std::mutex>lock(u->lock);auto&p=u->pools[c->descriptorPool];
   if(result==VK_SUCCESS){for(unsigned i=0;i<c->descriptorSetCount;i++){u->sets[out[i]]=c->descriptorPool;std::fprintf(stderr,"STEAMVR_SET allocate set=%p pool=%p layout=%p\n",(void*)out[i],(void*)c->descriptorPool,(void*)c->pSetLayouts[i]);}p.live+=c->descriptorSetCount;p.allocations+=c->descriptorSetCount;}
   std::fprintf(stderr,"STEAMVR_OBSERVER allocate pool=%p before=%llu request=%u after=%llu limit=%u total_allocated=%llu total_freed=%llu resets=%llu result=%d\n",(void*)c->descriptorPool,(unsigned long long)before,c->descriptorSetCount,(unsigned long long)p.live,p.limit,(unsigned long long)p.allocations,(unsigned long long)p.frees,(unsigned long long)p.resets,int(result));
@@ -98,8 +110,8 @@ VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice d,const VkDescriptorSetAllocate
  return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL freeSets(VkDevice d,VkDescriptorPool pool,uint32_t count,const VkDescriptorSet*sets){
- if(!observerEnabled()){auto ds=deviceFor(d);return ds.arena?ds.arena->free(pool,count,sets):reinterpret_cast<PFN_vkFreeDescriptorSets>(ds.gdpa(d,"vkFreeDescriptorSets"))(d,pool,count,sets);}
- auto ds=deviceFor(d);auto result=ds.arena?ds.arena->free(pool,count,sets):reinterpret_cast<PFN_vkFreeDescriptorSets>(ds.gdpa(d,"vkFreeDescriptorSets"))(d,pool,count,sets);
+ if(!observerEnabled()){auto&ds=deviceFor(d);return ds.arena?ds.arena->free(pool,count,sets):reinterpret_cast<PFN_vkFreeDescriptorSets>(ds.gdpa(d,"vkFreeDescriptorSets"))(d,pool,count,sets);}
+ auto&ds=deviceFor(d);auto result=ds.arena?ds.arena->free(pool,count,sets):reinterpret_cast<PFN_vkFreeDescriptorSets>(ds.gdpa(d,"vkFreeDescriptorSets"))(d,pool,count,sets);
  if(result==VK_SUCCESS){auto u=usageFor(d);std::lock_guard<std::mutex>lock(u->lock);auto&p=u->pools[pool];
   for(unsigned i=0;i<count;i++){std::fprintf(stderr,"STEAMVR_SET free set=%p pool=%p\n",(void*)sets[i],(void*)pool);}
   for(unsigned i=0;i<count;i++)if(u->sets.erase(sets[i])){if(p.live)p.live--;p.frees++;}
@@ -109,15 +121,15 @@ VKAPI_ATTR VkResult VKAPI_CALL freeSets(VkDevice d,VkDescriptorPool pool,uint32_
  return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL resetPool(VkDevice d,VkDescriptorPool pool,VkDescriptorPoolResetFlags flags){
- if(!observerEnabled()){auto ds=deviceFor(d);return ds.arena?ds.arena->reset(pool,flags):reinterpret_cast<PFN_vkResetDescriptorPool>(ds.gdpa(d,"vkResetDescriptorPool"))(d,pool,flags);}
- auto ds=deviceFor(d);auto result=ds.arena?ds.arena->reset(pool,flags):reinterpret_cast<PFN_vkResetDescriptorPool>(ds.gdpa(d,"vkResetDescriptorPool"))(d,pool,flags);
+ if(!observerEnabled()){auto&ds=deviceFor(d);return ds.arena?ds.arena->reset(pool,flags):reinterpret_cast<PFN_vkResetDescriptorPool>(ds.gdpa(d,"vkResetDescriptorPool"))(d,pool,flags);}
+ auto&ds=deviceFor(d);auto result=ds.arena?ds.arena->reset(pool,flags):reinterpret_cast<PFN_vkResetDescriptorPool>(ds.gdpa(d,"vkResetDescriptorPool"))(d,pool,flags);
  if(result==VK_SUCCESS){auto u=usageFor(d);std::lock_guard<std::mutex>lock(u->lock);auto&p=u->pools[pool];p.live=0;p.resets++;
   for(auto i=u->sets.begin();i!=u->sets.end();)if(i->second==pool)i=u->sets.erase(i);else ++i;
   std::fprintf(stderr,"STEAMVR_OBSERVER reset pool=%p\n",(void*)pool);
  }return result;
 }
 VKAPI_ATTR void VKAPI_CALL destroyPool(VkDevice d,VkDescriptorPool pool,const VkAllocationCallbacks*a){
- auto ds=deviceFor(d);if(ds.arena)ds.arena->destroy(pool,a);else reinterpret_cast<PFN_vkDestroyDescriptorPool>(ds.gdpa(d,"vkDestroyDescriptorPool"))(d,pool,a);
+ auto&ds=deviceFor(d);if(ds.arena)ds.arena->destroy(pool,a);else reinterpret_cast<PFN_vkDestroyDescriptorPool>(ds.gdpa(d,"vkDestroyDescriptorPool"))(d,pool,a);
  if(!observerEnabled())return;
  auto u=usageFor(d);std::lock_guard<std::mutex>lock(u->lock);u->pools.erase(pool);
  for(auto i=u->sets.begin();i!=u->sets.end();)if(i->second==pool)i=u->sets.erase(i);else ++i;
@@ -140,33 +152,27 @@ VKAPI_ATTR void VKAPI_CALL updateSets(VkDevice d,uint32_t count,const VkWriteDes
  }
  reinterpret_cast<PFN_vkUpdateDescriptorSets>(deviceFor(d).gdpa(d,"vkUpdateDescriptorSets"))(d,count,w,copies,c);
 }
-template<class T> Device commandDevice(T h){std::lock_guard<std::mutex>g(mutex);return devices.at(key(h));}
-template<class T> T ringNext(const Device&d,VkDevice h,const char*n){return reinterpret_cast<T>(d.gdpa(h,n));}
-// Dispatchable queue/command handles share the device dispatch key. Pass their
-// actual owning VkDevice to GDPA; never reinterpret a queue as VkDevice.
-std::unordered_map<void*,VkDevice> deviceHandles;
-VkDevice ringDevice(void*k){std::lock_guard<std::mutex>g(mutex);return deviceHandles.at(k);}
-VKAPI_ATTR VkResult VKAPI_CALL ringCreateBuffer(VkDevice h,const VkBufferCreateInfo*c,const VkAllocationCallbacks*a,VkBuffer*out){auto d=deviceFor(h);auto r=ringNext<PFN_vkCreateBuffer>(d,h,"vkCreateBuffer")(h,c,a,out);if(r==VK_SUCCESS&&d.ring)d.ring->created(*out,*c);return r;}
-VKAPI_ATTR VkResult VKAPI_CALL ringBindBuffer(VkDevice h,VkBuffer b,VkDeviceMemory m,VkDeviceSize o){auto d=deviceFor(h);auto r=ringNext<PFN_vkBindBufferMemory>(d,h,"vkBindBufferMemory")(h,b,m,o);if(r==VK_SUCCESS&&d.ring)d.ring->bound(b,m,o);return r;}
-VKAPI_ATTR VkResult VKAPI_CALL ringMap(VkDevice h,VkDeviceMemory m,VkDeviceSize o,VkDeviceSize z,VkMemoryMapFlags f,void**out){auto d=deviceFor(h);auto r=ringNext<PFN_vkMapMemory>(d,h,"vkMapMemory")(h,m,o,z,f,out);if(r==VK_SUCCESS&&d.ring){if(d.ring->mapped(m,o,z,out)&&nativeUpload::installed())nativeUpload::track(reinterpret_cast<uintptr_t>(out),d.ring);}return r;}
-VKAPI_ATTR void VKAPI_CALL ringDestroyBuffer(VkDevice h,VkBuffer b,const VkAllocationCallbacks*a){auto d=deviceFor(h);if(d.ring)d.ring->destroyed(b);ringNext<PFN_vkDestroyBuffer>(d,h,"vkDestroyBuffer")(h,b,a);}
-VKAPI_ATTR void VKAPI_CALL ringUnmap(VkDevice h,VkDeviceMemory m){auto d=deviceFor(h);if(d.ring)d.ring->unmapped(m);ringNext<PFN_vkUnmapMemory>(d,h,"vkUnmapMemory")(h,m);}
-VKAPI_ATTR VkResult VKAPI_CALL ringBegin(VkCommandBuffer c,const VkCommandBufferBeginInfo*i){auto d=commandDevice(c);auto h=ringDevice(key(c));auto r=ringNext<PFN_vkBeginCommandBuffer>(d,h,"vkBeginCommandBuffer")(c,i);if(r==VK_SUCCESS&&d.ring)d.ring->begin(c,i->flags);return r;}
-VKAPI_ATTR VkResult VKAPI_CALL ringAllocateCommands(VkDevice h,const VkCommandBufferAllocateInfo*i,VkCommandBuffer*out){auto d=deviceFor(h);auto r=ringNext<PFN_vkAllocateCommandBuffers>(d,h,"vkAllocateCommandBuffers")(h,i,out);if(r==VK_SUCCESS&&d.ring)d.ring->allocated(i->commandPool,i->commandBufferCount,out);return r;}
-VKAPI_ATTR void VKAPI_CALL ringFreeCommands(VkDevice h,VkCommandPool pool,uint32_t n,const VkCommandBuffer*c){auto d=deviceFor(h);ringNext<PFN_vkFreeCommandBuffers>(d,h,"vkFreeCommandBuffers")(h,pool,n,c);if(d.ring)d.ring->discarded(n,c,true);}
-VKAPI_ATTR VkResult VKAPI_CALL ringResetCommands(VkCommandBuffer c,VkCommandBufferResetFlags flags){auto d=commandDevice(c);auto h=ringDevice(key(c));auto r=ringNext<PFN_vkResetCommandBuffer>(d,h,"vkResetCommandBuffer")(c,flags);if(r==VK_SUCCESS&&d.ring)d.ring->discarded(1,&c);return r;}
-VKAPI_ATTR VkResult VKAPI_CALL ringResetCommandPool(VkDevice h,VkCommandPool p,VkCommandPoolResetFlags flags){auto d=deviceFor(h);auto r=ringNext<PFN_vkResetCommandPool>(d,h,"vkResetCommandPool")(h,p,flags);if(r==VK_SUCCESS&&d.ring)d.ring->poolReset(p,false);return r;}
-VKAPI_ATTR void VKAPI_CALL ringDestroyCommandPool(VkDevice h,VkCommandPool p,const VkAllocationCallbacks*a){auto d=deviceFor(h);ringNext<PFN_vkDestroyCommandPool>(d,h,"vkDestroyCommandPool")(h,p,a);if(d.ring)d.ring->poolReset(p,true);}
-VKAPI_ATTR VkResult VKAPI_CALL ringEnd(VkCommandBuffer c){auto d=commandDevice(c);auto h=ringDevice(key(c));auto r=ringNext<PFN_vkEndCommandBuffer>(d,h,"vkEndCommandBuffer")(c);if(r==VK_SUCCESS&&d.ring)d.ring->ended(c);return r;}
-VKAPI_ATTR void VKAPI_CALL ringCopy(VkCommandBuffer c,VkBuffer src,VkBuffer dst,uint32_t n,const VkBufferCopy*r){auto d=commandDevice(c);auto h=ringDevice(key(c));if(d.ring)for(uint32_t i=0;i<n;i++)d.ring->copy(c,src,r[i].srcOffset>UINT64_MAX-r[i].size?UINT64_MAX:r[i].srcOffset+r[i].size);ringNext<PFN_vkCmdCopyBuffer>(d,h,"vkCmdCopyBuffer")(c,src,dst,n,r);}
-VKAPI_ATTR void VKAPI_CALL ringImage(VkCommandBuffer c,VkBuffer src,VkImage dst,VkImageLayout l,uint32_t n,const VkBufferImageCopy*r){auto d=commandDevice(c);auto h=ringDevice(key(c));if(d.ring)d.ring->copy(c,src,UINT64_MAX);ringNext<PFN_vkCmdCopyBufferToImage>(d,h,"vkCmdCopyBufferToImage")(c,src,dst,l,n,r);}
-VKAPI_ATTR void VKAPI_CALL ringExecute(VkCommandBuffer c,uint32_t n,const VkCommandBuffer*cmds){auto d=commandDevice(c);auto h=ringDevice(key(c));if(d.ring)d.ring->unsupported();ringNext<PFN_vkCmdExecuteCommands>(d,h,"vkCmdExecuteCommands")(c,n,cmds);}
-VKAPI_ATTR void VKAPI_CALL ringFreeMemory(VkDevice h,VkDeviceMemory m,const VkAllocationCallbacks*a){auto d=deviceFor(h);if(d.ring)d.ring->unmapped(m);ringNext<PFN_vkFreeMemory>(d,h,"vkFreeMemory")(h,m,a);}
-// Extension aliases are not interchangeable with core entry-point availability.
-// Resolve exactly the spelling requested by the application.
-template<bool Khr> VkResult submit2(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){auto d=commandDevice(q);auto h=ringDevice(key(q));if(d.ring)d.ring->unsupported();return ringNext<PFN_vkQueueSubmit2>(d,h,Khr?"vkQueueSubmit2KHR":"vkQueueSubmit2")(q,n,i,f);}
-template<bool Khr> void copy2(VkCommandBuffer c,const VkCopyBufferInfo2*i){auto d=commandDevice(c);auto h=ringDevice(key(c));if(d.ring)d.ring->unsupported();ringNext<PFN_vkCmdCopyBuffer2>(d,h,Khr?"vkCmdCopyBuffer2KHR":"vkCmdCopyBuffer2")(c,i);}
-template<bool Khr> void image2(VkCommandBuffer c,const VkCopyBufferToImageInfo2*i){auto d=commandDevice(c);auto h=ringDevice(key(c));if(d.ring)d.ring->unsupported();ringNext<PFN_vkCmdCopyBufferToImage2>(d,h,Khr?"vkCmdCopyBufferToImage2KHR":"vkCmdCopyBufferToImage2")(c,i);}
+VKAPI_ATTR VkResult VKAPI_CALL ringCreateBuffer(VkDevice h,const VkBufferCreateInfo*c,const VkAllocationCallbacks*a,VkBuffer*out){auto&d=deviceFor(h);auto r=d.next.createBuffer(h,c,a,out);if(r==VK_SUCCESS&&d.ring)d.ring->created(*out,*c);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringBindBuffer(VkDevice h,VkBuffer b,VkDeviceMemory m,VkDeviceSize o){auto&d=deviceFor(h);auto r=d.next.bindBuffer(h,b,m,o);if(r==VK_SUCCESS&&d.ring)d.ring->bound(b,m,o);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringMap(VkDevice h,VkDeviceMemory m,VkDeviceSize o,VkDeviceSize z,VkMemoryMapFlags f,void**out){auto&d=deviceFor(h);auto r=d.next.map(h,m,o,z,f,out);if(r==VK_SUCCESS&&d.ring){if(d.ring->mapped(m,o,z,out)&&nativeUpload::installed())nativeUpload::track(reinterpret_cast<uintptr_t>(out),d.ring);}return r;}
+// Ring state for a handle is dropped before the driver frees it, so a thread
+// that gets the handle back from the driver starts with clean state.
+VKAPI_ATTR void VKAPI_CALL ringDestroyBuffer(VkDevice h,VkBuffer b,const VkAllocationCallbacks*a){auto&d=deviceFor(h);if(d.ring)d.ring->destroyed(b);d.next.destroyBuffer(h,b,a);}
+VKAPI_ATTR void VKAPI_CALL ringUnmap(VkDevice h,VkDeviceMemory m){auto&d=deviceFor(h);if(d.ring)d.ring->unmapped(m);d.next.unmap(h,m);}
+VKAPI_ATTR void VKAPI_CALL ringFreeMemory(VkDevice h,VkDeviceMemory m,const VkAllocationCallbacks*a){auto&d=deviceFor(h);if(d.ring)d.ring->unmapped(m);d.next.freeMemory(h,m,a);}
+VKAPI_ATTR void VKAPI_CALL ringFreeCommands(VkDevice h,VkCommandPool pool,uint32_t n,const VkCommandBuffer*c){auto&d=deviceFor(h);if(d.ring)d.ring->discarded(n,c,true);d.next.freeCommands(h,pool,n,c);}
+VKAPI_ATTR void VKAPI_CALL ringDestroyCommandPool(VkDevice h,VkCommandPool p,const VkAllocationCallbacks*a){auto&d=deviceFor(h);if(d.ring)d.ring->poolReset(p,true);d.next.destroyCommandPool(h,p,a);}
+VKAPI_ATTR VkResult VKAPI_CALL ringAllocateCommands(VkDevice h,const VkCommandBufferAllocateInfo*i,VkCommandBuffer*out){auto&d=deviceFor(h);auto r=d.next.allocateCommands(h,i,out);if(r==VK_SUCCESS&&d.ring)d.ring->allocated(i->commandPool,i->commandBufferCount,out);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringResetCommands(VkCommandBuffer c,VkCommandBufferResetFlags flags){auto&d=deviceFor(c);auto r=d.next.resetCommands(c,flags);if(r==VK_SUCCESS&&d.ring)d.ring->discarded(1,&c);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringResetCommandPool(VkDevice h,VkCommandPool p,VkCommandPoolResetFlags flags){auto&d=deviceFor(h);auto r=d.next.resetCommandPool(h,p,flags);if(r==VK_SUCCESS&&d.ring)d.ring->poolReset(p,false);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringBegin(VkCommandBuffer c,const VkCommandBufferBeginInfo*i){auto&d=deviceFor(c);auto r=d.next.begin(c,i);if(r==VK_SUCCESS&&d.ring)d.ring->begin(c,i->flags);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringEnd(VkCommandBuffer c){auto&d=deviceFor(c);auto r=d.next.end(c);if(r==VK_SUCCESS&&d.ring)d.ring->ended(c);return r;}
+VKAPI_ATTR void VKAPI_CALL ringCopy(VkCommandBuffer c,VkBuffer src,VkBuffer dst,uint32_t n,const VkBufferCopy*r){auto&d=deviceFor(c);if(d.ring)for(uint32_t i=0;i<n;i++)d.ring->copy(c,src,r[i].srcOffset>UINT64_MAX-r[i].size?UINT64_MAX:r[i].srcOffset+r[i].size);d.next.copy(c,src,dst,n,r);}
+VKAPI_ATTR void VKAPI_CALL ringImage(VkCommandBuffer c,VkBuffer src,VkImage dst,VkImageLayout l,uint32_t n,const VkBufferImageCopy*r){auto&d=deviceFor(c);if(d.ring)d.ring->copy(c,src,UINT64_MAX);d.next.image(c,src,dst,l,n,r);}
+VKAPI_ATTR void VKAPI_CALL ringExecute(VkCommandBuffer c,uint32_t n,const VkCommandBuffer*cmds){auto&d=deviceFor(c);if(d.ring)d.ring->unsupported();d.next.execute(c,n,cmds);}
+template<bool Khr> VkResult submit2(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){auto&d=deviceFor(q);if(d.ring)d.ring->unsupported();return d.next.submit2[Khr](q,n,i,f);}
+template<bool Khr> void copy2(VkCommandBuffer c,const VkCopyBufferInfo2*i){auto&d=deviceFor(c);if(d.ring)d.ring->unsupported();d.next.copy2[Khr](c,i);}
+template<bool Khr> void image2(VkCommandBuffer c,const VkCopyBufferToImageInfo2*i){auto&d=deviceFor(c);if(d.ring)d.ring->unsupported();d.next.image2[Khr](c,i);}
 VKAPI_ATTR VkResult VKAPI_CALL ringSubmit2(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){return submit2<false>(q,n,i,f);}
 VKAPI_ATTR VkResult VKAPI_CALL ringSubmit2KHR(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){return submit2<true>(q,n,i,f);}
 VKAPI_ATTR void VKAPI_CALL ringCopy2(VkCommandBuffer c,const VkCopyBufferInfo2*i){copy2<false>(c,i);}
@@ -174,13 +180,13 @@ VKAPI_ATTR void VKAPI_CALL ringCopy2KHR(VkCommandBuffer c,const VkCopyBufferInfo
 VKAPI_ATTR void VKAPI_CALL ringImage2(VkCommandBuffer c,const VkCopyBufferToImageInfo2*i){image2<false>(c,i);}
 VKAPI_ATTR void VKAPI_CALL ringImage2KHR(VkCommandBuffer c,const VkCopyBufferToImageInfo2*i){image2<true>(c,i);}
 VKAPI_ATTR VkResult VKAPI_CALL ringSubmit(VkQueue q,uint32_t n,const VkSubmitInfo*i,VkFence f){
- auto d=commandDevice(q);auto h=ringDevice(key(q));bool touched=d.ring&&d.ring->touches(n,i);
+ auto&d=deviceFor(q);bool touched=d.ring&&d.ring->touches(n,i);
  VkFence completion=VK_NULL_HANDLE;
- if(touched){VkFenceCreateInfo c{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,nullptr,0};if(ringNext<PFN_vkCreateFence>(d,h,"vkCreateFence")(h,&c,nullptr,&completion)!=VK_SUCCESS){d.ring->failed();touched=false;}}
- auto submit=ringNext<PFN_vkQueueSubmit>(d,h,"vkQueueSubmit");auto result=submit(q,n,i,touched&&!f?completion:f);
- if(touched){auto checkpoint=result;if(result==VK_SUCCESS&&f)checkpoint=submit(q,0,nullptr,completion);
+ if(touched){VkFenceCreateInfo c{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,nullptr,0};if(d.next.createFence(d.handle,&c,nullptr,&completion)!=VK_SUCCESS){d.ring->failed();touched=false;}}
+ auto result=d.next.submit(q,n,i,touched&&!f?completion:f);
+ if(touched){auto checkpoint=result;if(result==VK_SUCCESS&&f)checkpoint=d.next.submit(q,0,nullptr,completion);
   if(checkpoint==VK_SUCCESS)d.ring->submitted(q,n,i,completion);
-  else{d.ring->failed();ringNext<PFN_vkDestroyFence>(d,h,"vkDestroyFence")(h,completion,nullptr);}}
+  else{d.ring->failed();d.next.destroyFence(d.handle,completion,nullptr);}}
  return result;
 }
 PFN_vkVoidFunction observationHook(const char*n){
@@ -200,7 +206,12 @@ PFN_vkVoidFunction observationHook(const char*n){
  #undef OBS
  return nullptr;
 }
-VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice d,const VkAllocationCallbacks*a){auto state=deviceFor(d);auto next=state.destroy;ShaderAdapter::cleanup(d);if(state.ring){nativeUpload::forget(state.ring);state.ring->cleanup();}{std::lock_guard<std::mutex>lock(mutex);devices.erase(key(d));usage.erase(key(d));deviceHandles.erase(key(d));}next(d,a);}
+VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice d,const VkAllocationCallbacks*a){
+ std::unique_ptr<Device> state;
+ {std::lock_guard<std::mutex>lock(mutex);auto i=devices.find(key(d));state=std::move(i->second);devices.erase(i);usage.erase(key(d));}
+ ShaderAdapter::cleanup(d);if(state->ring){nativeUpload::forget(state->ring);state->ring->cleanup();}
+ state->destroy(d,a);
+}
 VKAPI_ATTR void VKAPI_CALL destroyInstance(VkInstance h,const VkAllocationCallbacks*a){
  Instance state;{std::lock_guard<std::mutex>lock(mutex);state=instances.at(key(h));instances.erase(key(h));}
  reinterpret_cast<PFN_vkDestroyInstance>(state.gipa(h,"vkDestroyInstance"))(h,a);
@@ -223,14 +234,26 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCre
  if(!chain)return VK_ERROR_INITIALIZATION_FAILED;
  auto gipa=chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;auto gdpa=chain->u.pLayerInfo->pfnNextGetDeviceProcAddr;chain->u.pLayerInfo=chain->u.pLayerInfo->pNext;
  auto state=instanceFor(h);auto result=reinterpret_cast<PFN_vkCreateDevice>(gipa(state.handle,"vkCreateDevice"))(h,c,a,out);
- if(result==VK_SUCCESS){Device d{gdpa,reinterpret_cast<PFN_vkCreateDescriptorPool>(gdpa(*out,"vkCreateDescriptorPool")),reinterpret_cast<PFN_vkDestroyDevice>(gdpa(*out,"vkDestroyDevice"))};
+ if(result!=VK_SUCCESS)return result;
+ try{
+  auto d=std::make_unique<Device>();d->handle=*out;d->gdpa=gdpa;
+  const auto get=[&](auto&f,const char*name){f=reinterpret_cast<std::decay_t<decltype(f)>>(gdpa(*out,name));};
+  get(d->createPool,"vkCreateDescriptorPool");get(d->destroy,"vkDestroyDevice");
   if(descriptorEnabled()){
-   d.arena=std::make_shared<DescriptorArena>(DescriptorArena::Driver{*out,d.createPool,reinterpret_cast<PFN_vkDestroyDescriptorPool>(gdpa(*out,"vkDestroyDescriptorPool")),reinterpret_cast<PFN_vkAllocateDescriptorSets>(gdpa(*out,"vkAllocateDescriptorSets")),reinterpret_cast<PFN_vkFreeDescriptorSets>(gdpa(*out,"vkFreeDescriptorSets")),reinterpret_cast<PFN_vkResetDescriptorPool>(gdpa(*out,"vkResetDescriptorPool"))});
+   DescriptorArena::Driver driver{*out,d->createPool};
+   get(driver.destroy,"vkDestroyDescriptorPool");get(driver.allocate,"vkAllocateDescriptorSets");get(driver.free,"vkFreeDescriptorSets");get(driver.reset,"vkResetDescriptorPool");
+   d->arena=std::make_shared<DescriptorArena>(driver);
   }
   if(ringEnabled()){
+   auto&n=d->next;
+   get(n.createBuffer,"vkCreateBuffer");get(n.bindBuffer,"vkBindBufferMemory");get(n.map,"vkMapMemory");get(n.destroyBuffer,"vkDestroyBuffer");get(n.unmap,"vkUnmapMemory");get(n.freeMemory,"vkFreeMemory");
+   get(n.allocateCommands,"vkAllocateCommandBuffers");get(n.freeCommands,"vkFreeCommandBuffers");get(n.resetCommands,"vkResetCommandBuffer");get(n.resetCommandPool,"vkResetCommandPool");get(n.destroyCommandPool,"vkDestroyCommandPool");
+   get(n.begin,"vkBeginCommandBuffer");get(n.end,"vkEndCommandBuffer");get(n.copy,"vkCmdCopyBuffer");get(n.image,"vkCmdCopyBufferToImage");get(n.execute,"vkCmdExecuteCommands");
+   get(n.submit,"vkQueueSubmit");get(n.createFence,"vkCreateFence");get(n.destroyFence,"vkDestroyFence");
+   get(n.submit2[0],"vkQueueSubmit2");get(n.submit2[1],"vkQueueSubmit2KHR");get(n.copy2[0],"vkCmdCopyBuffer2");get(n.copy2[1],"vkCmdCopyBuffer2KHR");get(n.image2[0],"vkCmdCopyBufferToImage2");get(n.image2[1],"vkCmdCopyBufferToImage2KHR");
    VkPhysicalDeviceMemoryProperties memory{};
    reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(gipa(state.handle,"vkGetPhysicalDeviceMemoryProperties"))(h,&memory);
-   d.ring=std::make_shared<TransferRing>(TransferRing::Driver{*out,gdpa,memory});
+   d->ring=std::make_shared<TransferRing>(TransferRing::Driver{*out,gdpa,memory});
    if(!nativeUpload::install())std::fprintf(stderr,"STEAMVR_RING uploader signature not recognized; retirement only\n");
   }
   if(patchSelected("shared-resource-release.enabled")&&!sharedResourceRelease::install())
@@ -238,12 +261,13 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCre
   const bool shader=inCompositor()&&ShaderAdapter::enabled();
   if(inCompositor())
    std::fprintf(stderr,"STEAMVR_PATCHES descriptors=%d transfer_ring=%d shader=%d native_upload=%d\n",
-                bool(d.arena),bool(d.ring),shader,bool(d.ring)&&nativeUpload::installed());
-  if(shader){
-   try{ShaderAdapter::registerDevice(*out,gdpa);}catch(const std::bad_alloc&){d.destroy(*out,a);*out=VK_NULL_HANDLE;return VK_ERROR_OUT_OF_HOST_MEMORY;}
-  }
-  std::lock_guard<std::mutex>lock(mutex);devices[key(*out)]=d;deviceHandles[key(*out)]=*out;
- }return result;
+                bool(d->arena),bool(d->ring),shader,bool(d->ring)&&nativeUpload::installed());
+  if(shader)ShaderAdapter::registerDevice(*out,gdpa);
+  std::lock_guard<std::mutex>lock(mutex);devices.emplace(key(*out),std::move(d));
+ }catch(const std::bad_alloc&){
+  ShaderAdapter::cleanup(*out);reinterpret_cast<PFN_vkDestroyDevice>(gdpa(*out,"vkDestroyDevice"))(*out,a);*out=VK_NULL_HANDLE;return VK_ERROR_OUT_OF_HOST_MEMORY;
+ }
+ return result;
 }
 }
 extern "C" {

@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/random.h>
 #include "version.hpp"
 #include "gpu_launch.hpp"
+#include "../runtime/profile_protocol.hpp"
 #include "third_party/nlohmann/json.hpp"
 namespace fs = std::filesystem;
 static fs::path installation() {
@@ -48,13 +50,20 @@ static void activate(const fs::path& root,const gpuLaunch::Plan&gpu) {
 // Selecting the GPU's VR power profile needs root, and Steam's sandbox ignores
 // setuid. So the host-side launcher starts the authorized helper's service
 // before Steam or SteamVR's container; the bridge leases it from inside
-// SteamVR, and it exits with the process this launcher becomes. When a service
-// already holds the GPU, a second one backs off on its policy lock.
-static void startProfileService(const fs::path&root,const gpuLaunch::Plan&gpu){
+// SteamVR through the session endpoint exported here, and the service exits
+// with the process this launcher becomes. When a service already holds the
+// GPU, a second one backs off on its policy lock.
+static void startProfileService(const gpuLaunch::Plan&gpu){
     if(const char*v=getenv("MUXLESS_VR_PROFILE");v&&!strcmp(v,"0"))return;
-    const auto helper=root/"muxless-vr-profile";struct stat st{};
     const auto&s=gpu.selector; // pci-DDDD_BB_DD_F
-    if(stat(helper.c_str(),&st)||st.st_uid!=0||!(st.st_mode&S_ISUID)||s.size()!=16||s.compare(0,4,"pci-"))return;
+    if(!vrProfile::helperTrusted()||s.size()!=16||s.compare(0,4,"pci-"))return;
+    // An outer launcher's endpoint stays: its service keeps serving this session.
+    if(!vrProfile::validEndpoint(getenv(vrProfile::endpointVariable))){
+        unsigned char random[vrProfile::endpointLength/2];char token[vrProfile::endpointLength+1];
+        if(getrandom(random,sizeof(random),0)!=ssize_t(sizeof(random)))return;
+        for(size_t i=0;i<sizeof(random);i++)std::snprintf(token+2*i,3,"%02x",random[i]);
+        if(setenv(vrProfile::endpointVariable,token,1))return;
+    }
     const auto node="/dev/dri/by-path/pci-"+s.substr(4,4)+":"+s.substr(9,2)+":"+s.substr(12,2)+"."+s.substr(15)+"-render";
     const int render=open(node.c_str(),O_RDWR|O_CLOEXEC);
     if(render<0)return;
@@ -62,27 +71,33 @@ static void startProfileService(const fs::path&root,const gpuLaunch::Plan&gpu){
     if(!child){
         // The helper expects the render node as fd 3, open across exec.
         if(render==3?fcntl(3,F_SETFD,0)==0:dup2(render,3)==3)
-            execl(helper.c_str(),helper.c_str(),"--serve",nullptr);
+            execl(vrProfile::helperPath,vrProfile::helperPath,"--serve",nullptr);
         _exit(127);
     }
     close(render);
     if(child>0)while(waitpid(child,nullptr,0)<0&&errno==EINTR){}
 }
+// A missing log never stops SteamVR: the launch continues on the inherited stderr.
 static void startLog(char**command) {
-    const char *xdg=getenv("XDG_STATE_HOME"),*home=getenv("HOME");
-    if(!home)return;
-    auto runs=(xdg&&*xdg?fs::path(xdg):fs::path(home)/".local/state")/"wmr-gpu-bridge/runs";
-    auto now=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    auto dir=runs/(std::to_string(now)+"-"+std::to_string(getpid()));fs::create_directories(dir);
-    nlohmann::json info={{"version",MUXLESS_VR_BRIDGE_VERSION},{"pid",getpid()},{"command",command[0]}};
-    {std::ofstream file(dir/"run.json");file<<info.dump(2)<<'\n';}
-    int fd=open((dir/"runtime.log").c_str(),O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0600);
-    if(fd<0)throw std::runtime_error("Cannot open session log");
-    if(dup2(fd,STDERR_FILENO)<0){close(fd);throw std::runtime_error("Cannot redirect session log");}close(fd);
-    std::vector<fs::path> old;
-    for(auto&e:fs::directory_iterator(runs))if(e.is_directory()&&!e.is_symlink()&&fs::exists(e.path()/"run.json"))old.push_back(e.path());
+    fs::path runs;
+    try{
+        const char *xdg=getenv("XDG_STATE_HOME"),*home=getenv("HOME");
+        if(!(xdg&&*xdg)&&!home)throw std::runtime_error("HOME unset");
+        runs=(xdg&&*xdg?fs::path(xdg):fs::path(home)/".local/state")/"wmr-gpu-bridge/runs";
+        auto now=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        auto dir=runs/(std::to_string(now)+"-"+std::to_string(getpid()));fs::create_directories(dir);
+        nlohmann::json info={{"version",MUXLESS_VR_BRIDGE_VERSION},{"pid",getpid()},{"command",command[0]}};
+        {std::ofstream file(dir/"run.json");file<<info.dump(2)<<'\n';if(!file)throw std::runtime_error("Cannot write "+(dir/"run.json").string());}
+        int fd=open((dir/"runtime.log").c_str(),O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0600);
+        if(fd<0)throw std::runtime_error("Cannot open session log");
+        if(dup2(fd,STDERR_FILENO)<0){close(fd);throw std::runtime_error("Cannot redirect session log");}close(fd);
+    }catch(const std::exception&e){std::fprintf(stderr,"Muxless VR Bridge: running without a session log: %s\n",e.what());return;}
+    // Keep the newest runs. A failure here only leaves older logs behind.
+    std::error_code ec;std::vector<fs::path> old;
+    for(fs::directory_iterator it(runs,ec),end;!ec&&it!=end;it.increment(ec))
+        if(it->is_directory(ec)&&!it->is_symlink(ec)&&fs::exists(it->path()/"run.json",ec))old.push_back(it->path());
     std::sort(old.begin(),old.end());
-    while(old.size()>3){std::error_code ec;fs::remove_all(old.front(),ec);old.erase(old.begin());}
+    for(size_t i=0;i+3<old.size();i++)fs::remove_all(old[i],ec);
 }
 int main(int argc,char**argv){try{
     if(argc<2||!strcmp(argv[1],"--help")){
@@ -103,7 +118,7 @@ int main(int argc,char**argv){try{
     if(steam)gpuLaunch::requireDgpuSteam(gpu);
     activate(root,gpu);
     std::fprintf(stderr,"Muxless VR Bridge: requested render GPU %s (%s, UUID %s)\n",gpu.name.c_str(),gpu.selector.c_str(),gpu.uuid.c_str());
-    startProfileService(root,gpu);
+    startProfileService(gpu);
     if(steam){std::vector<char*>args{const_cast<char*>("steam")};for(int i=2;i<argc;i++)args.push_back(argv[i]);args.push_back(nullptr);execvp("steam",args.data());}
     else{
         // This path wraps SteamVR (its launch option), not games. Wine-based

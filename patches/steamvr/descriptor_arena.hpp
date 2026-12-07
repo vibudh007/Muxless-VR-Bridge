@@ -1,6 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -38,6 +39,9 @@ private:
  std::unordered_map<VkDescriptorPool,std::shared_ptr<Root>> roots_;
  std::shared_ptr<Root> root(VkDescriptorPool pool){std::lock_guard<std::mutex>l(registryLock_);auto i=roots_.find(pool);return i==roots_.end()?nullptr:i->second;}
  static bool exhausted(VkResult r){return r==VK_ERROR_OUT_OF_POOL_MEMORY||r==VK_ERROR_FRAGMENTED_POOL;}
+ // Pool changes are reported first and then sparsely, never per frame.
+ std::atomic<uint64_t> changes_{0};
+ bool report(){const auto n=++changes_;return n<=3||n%128==0;}
  VkResult allocateFrom(Root&r,Child&child,const VkDescriptorSetAllocateInfo&request,VkDescriptorSet*out){
   auto actual=request;actual.descriptorPool=child.handle;
   auto result=driver_.allocate(driver_.device,&actual,out);
@@ -81,26 +85,35 @@ public:
   Child child{backing,0};result=allocateFrom(*r,child,*c,out);
   if(result!=VK_SUCCESS){driver_.destroy(driver_.device,backing,r->callbacks());return result;}
   r->children.push_back(child);
-  std::fprintf(stderr,"STEAMVR_ARENA grow root=%p backing=%p pools=%zu live_sets=%zu\n",(void*)r->handle,(void*)backing,r->children.size(),r->sets.size());
+  if(report())std::fprintf(stderr,"STEAMVR_ARENA grow root=%p backing=%p pools=%zu live_sets=%zu\n",(void*)r->handle,(void*)backing,r->children.size(),r->sets.size());
   return VK_SUCCESS;
  }
  VkResult free(VkDescriptorPool pool,uint32_t count,const VkDescriptorSet*sets){
   auto r=root(pool);if(!r)return driver_.free(driver_.device,pool,count,sets);
   std::lock_guard<std::mutex>l(r->lock);
-  // Validate ownership before freeing anything. Null handles are allowed by Vulkan.
-  for(uint32_t i=0;i<count;i++)if(sets[i]&&std::none_of(r->sets.begin(),r->sets.end(),[&](const Allocation&a){return a.set==sets[i];}))return driver_.free(driver_.device,pool,count,sets);
+  VkResult result=VK_SUCCESS;
   for(uint32_t i=0;i<count;i++){
-   if(!sets[i])continue;
+   if(!sets[i])continue;  // Null handles are allowed by Vulkan.
    auto a=std::find_if(r->sets.begin(),r->sets.end(),[&](const Allocation&x){return x.set==sets[i];});
-   if(a==r->sets.end())continue;
-   auto result=driver_.free(driver_.device,a->owner,1,&sets[i]);if(result!=VK_SUCCESS)return result;
-   auto child=std::find_if(r->children.begin(),r->children.end(),[&](const Child&x){return x.handle==a->owner;});child->live--;
+   // A set this arena never handed out (an application error) goes to the pool the application named.
+   const bool tracked=a!=r->sets.end();
+   const auto freed=driver_.free(driver_.device,tracked?a->owner:pool,1,&sets[i]);
+   if(freed!=VK_SUCCESS){result=freed;continue;}
+   if(!tracked)continue;
+   std::find_if(r->children.begin(),r->children.end(),[&](const Child&x){return x.handle==a->owner;})->live--;
    *a=r->sets.back();r->sets.pop_back();
   }
+  // Empty backing pools are destroyed, but one empty pool stays as a spare,
+  // so sets hovering at a pool boundary never create and destroy pools.
+  bool spare=!r->children.front().live;
   for(auto i=r->children.begin()+1;i!=r->children.end();){
-   if(i->live==0){std::fprintf(stderr,"STEAMVR_ARENA reclaim backing=%p\n",(void*)i->handle);driver_.destroy(driver_.device,i->handle,r->callbacks());i=r->children.erase(i);}else ++i;
+   if(!i->live&&spare){
+    if(report())std::fprintf(stderr,"STEAMVR_ARENA reclaim backing=%p\n",(void*)i->handle);
+    driver_.destroy(driver_.device,i->handle,r->callbacks());i=r->children.erase(i);continue;
+   }
+   spare|=!i->live;++i;
   }
-  return VK_SUCCESS;
+  return result;
  }
  VkResult reset(VkDescriptorPool pool,VkDescriptorPoolResetFlags flags){
   auto r=root(pool);if(!r)return driver_.reset(driver_.device,pool,flags);
