@@ -88,8 +88,9 @@ public:
         }
     }
 
+    // A retired display also signals its waiters, like a final vblank: a Vulkan
+    // fence has no "cancelled" state, and an error would fail sibling waits.
     void signal() noexcept { finish(VK_SUCCESS); }
-    void cancel() noexcept { finish(VK_ERROR_UNKNOWN); }
 
 private:
     std::shared_ptr<DisplayEventNotifier> changed;

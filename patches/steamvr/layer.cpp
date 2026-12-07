@@ -18,6 +18,7 @@
 #include "transfer_ring.hpp"
 #include "native_upload.hpp"
 #include "shared_resource_release.hpp"
+#include "overlay_texture_release.hpp"
 namespace {
 struct Instance {VkInstance handle;PFN_vkGetInstanceProcAddr gipa;};
 struct Device {PFN_vkGetDeviceProcAddr gdpa;PFN_vkCreateDescriptorPool createPool;PFN_vkDestroyDevice destroy;std::shared_ptr<DescriptorArena> arena{};std::shared_ptr<TransferRing> ring{};};
@@ -28,24 +29,28 @@ std::mutex mutex;
 std::unordered_map<void*,Instance> instances;
 std::unordered_map<void*,Device> devices;
 template<class T> void* key(T h){return *reinterpret_cast<void**>(h);}
-bool inCompositor(){
- static const bool result=[](){
+const std::string&processName(){
+ static const std::string name=[](){
   char path[4096];
   auto count=readlink("/proc/self/exe",path,sizeof(path)-1);
-  if(count<0||count>=ssize_t(sizeof(path)-1))return false;
+  if(count<0||count>=ssize_t(sizeof(path)-1))return std::string();
   path[count]=0;
-  const char*name=std::strrchr(path,'/');
-  return name&&std::strcmp(name+1,"vrcompositor")==0;
+  const char*slash=std::strrchr(path,'/');
+  return std::string(slash?slash+1:path);
  }();
+ return name;
+}
+bool inCompositor(){
+ static const bool result=processName()=="vrcompositor"||processName()=="vrcompositor.real";
  return result;
 }
-bool patchSelected(const char*filename){
- if(!inCompositor())return false;
+bool configured(const char*filename){
  std::ifstream file(patchConfigDirectory()+"/"+filename);
  std::string value;
  std::getline(file,value);
  return value=="1";
 }
+bool patchSelected(const char*filename){return inCompositor()&&configured(filename);}
 bool descriptorEnabled(){
  static const bool enabled=patchSelected("descriptor-arena.enabled");
  return enabled;
@@ -170,7 +175,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ringBindBuffer(VkDevice h,VkBuffer b,VkDeviceMemo
 VKAPI_ATTR VkResult VKAPI_CALL ringMap(VkDevice h,VkDeviceMemory m,VkDeviceSize o,VkDeviceSize z,VkMemoryMapFlags f,void**out){auto d=deviceFor(h);auto r=ringNext<PFN_vkMapMemory>(d,h,"vkMapMemory")(h,m,o,z,f,out);if(r==VK_SUCCESS&&d.ring){if(d.ring->mapped(m,o,z,out)&&nativeUpload::installed())nativeUpload::track(reinterpret_cast<uintptr_t>(out),d.ring);}return r;}
 VKAPI_ATTR void VKAPI_CALL ringDestroyBuffer(VkDevice h,VkBuffer b,const VkAllocationCallbacks*a){auto d=deviceFor(h);if(d.ring)d.ring->destroyed(b);ringNext<PFN_vkDestroyBuffer>(d,h,"vkDestroyBuffer")(h,b,a);}
 VKAPI_ATTR void VKAPI_CALL ringUnmap(VkDevice h,VkDeviceMemory m){auto d=deviceFor(h);if(d.ring)d.ring->unmapped(m);ringNext<PFN_vkUnmapMemory>(d,h,"vkUnmapMemory")(h,m);}
-VKAPI_ATTR VkResult VKAPI_CALL ringBegin(VkCommandBuffer c,const VkCommandBufferBeginInfo*i){auto d=commandDevice(c);auto h=ringDevice(key(c));auto r=ringNext<PFN_vkBeginCommandBuffer>(d,h,"vkBeginCommandBuffer")(c,i);if(r==VK_SUCCESS&&d.ring)d.ring->begin(c);return r;}
+VKAPI_ATTR VkResult VKAPI_CALL ringBegin(VkCommandBuffer c,const VkCommandBufferBeginInfo*i){auto d=commandDevice(c);auto h=ringDevice(key(c));auto r=ringNext<PFN_vkBeginCommandBuffer>(d,h,"vkBeginCommandBuffer")(c,i);if(r==VK_SUCCESS&&d.ring)d.ring->begin(c,i->flags);return r;}
 VKAPI_ATTR VkResult VKAPI_CALL ringAllocateCommands(VkDevice h,const VkCommandBufferAllocateInfo*i,VkCommandBuffer*out){auto d=deviceFor(h);auto r=ringNext<PFN_vkAllocateCommandBuffers>(d,h,"vkAllocateCommandBuffers")(h,i,out);if(r==VK_SUCCESS&&d.ring)d.ring->allocated(i->commandPool,i->commandBufferCount,out);return r;}
 VKAPI_ATTR void VKAPI_CALL ringFreeCommands(VkDevice h,VkCommandPool pool,uint32_t n,const VkCommandBuffer*c){auto d=deviceFor(h);ringNext<PFN_vkFreeCommandBuffers>(d,h,"vkFreeCommandBuffers")(h,pool,n,c);if(d.ring)d.ring->discarded(n,c,true);}
 VKAPI_ATTR VkResult VKAPI_CALL ringResetCommands(VkCommandBuffer c,VkCommandBufferResetFlags flags){auto d=commandDevice(c);auto h=ringDevice(key(c));auto r=ringNext<PFN_vkResetCommandBuffer>(d,h,"vkResetCommandBuffer")(c,flags);if(r==VK_SUCCESS&&d.ring)d.ring->discarded(1,&c);return r;}
@@ -230,6 +235,9 @@ VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo*c,const
  if(!chain)return VK_ERROR_INITIALIZATION_FAILED;
  auto next=chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;chain->u.pLayerInfo=chain->u.pLayerInfo->pNext;
  auto result=reinterpret_cast<PFN_vkCreateInstance>(next(VK_NULL_HANDLE,"vkCreateInstance"))(c,a,out);
+ // SteamVR's client library creates an instance in Steam's web helper too.
+ if(result==VK_SUCCESS&&processName()=="steamwebhelper"&&configured("overlay-texture-release.enabled")&&!overlayTextureRelease::install())
+  std::fputs("STEAMWEBHELPER_OVERLAY_TEXTURE operation not recognized; repair inactive\n",stderr);
  if(result==VK_SUCCESS){std::lock_guard<std::mutex>lock(mutex);instances[key(*out)]={*out,next};}return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCreateInfo*c,const VkAllocationCallbacks*a,VkDevice*out){

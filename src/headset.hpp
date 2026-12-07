@@ -33,6 +33,8 @@ public:
 
     VkResult queueVblank(std::shared_ptr<DisplayEvent> event);
     VkResult counter(uint64_t *value) const;
+    // GPU duration of one completed headset copy; sets how early the display latches.
+    void copyTime(uint64_t ns);
     uint64_t feedbackGeneration() const;
     void waitForFeedback(uint64_t generation, uint64_t timeoutNs);
     void wakeFeedbackWaiters();

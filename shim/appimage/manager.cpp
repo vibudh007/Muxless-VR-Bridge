@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <sys/utsname.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -21,6 +22,7 @@
 #include <optional>
 #include "../../patches/steamvr/pipewire_metadata.hpp"
 #include "../../patches/steamvr/room_setup_exit.hpp"
+#include "../../runtime/vr_profile.hpp"
 #include "../version.hpp"
 #include "../config_text.hpp"
 #include "../gpu_launch.hpp"
@@ -110,6 +112,11 @@ static json doctor(){auto d=discover();json r={{"schema",1},{"version",MUXLESS_V
  return r;
 }
 static std::vector<fs::path> runs(){std::vector<fs::path>v;std::error_code ec;if(!fs::exists(state()/"runs"))return v;for(auto&e:fs::directory_iterator(state()/"runs",ec))if(e.is_directory()&&!e.is_symlink()&&fs::exists(e.path()/"run.json"))v.push_back(e.path());std::sort(v.begin(),v.end(),[](const fs::path&a,const fs::path&b){return fs::last_write_time(a/"run.json")>fs::last_write_time(b/"run.json");});return v;}
+// SVR-010 runs inside vrserver, which never loads Vulkan layers. SteamVR loads
+// registered drivers into vrserver, so the package registers one inert driver
+// as the vehicle for vrserver repairs (see patches/steamvr/vrserver_driver.cpp).
+static constexpr const char*vrserverDriverName="muxless_steamvr_patches";
+static fs::path vrserverDriverDirectory(const fs::path&libdir){return libdir/"steamvr-driver"/vrserverDriverName;}
 static json runtimeStatus(const fs::path&proc="/proc"){
  auto list=runs();auto candidates=processes("vrcompositor",proc);
  const auto mapping=" "+(libraryDirectory()/"libmuxless_vr_bridge.so").string()+"\n";
@@ -143,13 +150,46 @@ static json runtimeStatus(const fs::path&proc="/proc"){
   candidates.empty()?"SteamVR compositor is not running; start SteamVR and retry --verify --runtime":
   unreadable?"Linux did not allow the compositor mappings or environment to be read; activation is unverified":
   "Compositor found, but the installed bridge is not mapped; check SteamVR launch integration";
- return {{"state",status},{"pid",pid},{"session",list.empty()?"":list[0].string()},{"detail",detail}};
+ // The repair carriers load independently of the bridge: the layer into the
+ // compositor, the server driver into vrserver.
+ const auto carrier=[&](const char*name,const fs::path&library){
+  const auto found=processes(name,proc);
+  if(found.empty())return "not_running";
+  std::ifstream file(proc/std::to_string(found.front())/"maps");
+  if(!file)return "unverified";
+  const std::string maps(std::istreambuf_iterator<char>(file),{});
+  return maps.find(" "+library.string()+"\n")==std::string::npos?"not_loaded":"loaded";
+ };
+ const auto repairs=json{{"compositor_layer",carrier("vrcompositor",libraryDirectory()/"libsteamvr_runtime_patches.so")},
+  {"vrserver_driver",carrier("vrserver",vrserverDriverDirectory(libraryDirectory())/"bin/linux64/driver_muxless_steamvr_patches.so")}};
+ return {{"state",status},{"pid",pid},{"session",list.empty()?"":list[0].string()},{"detail",detail},{"repairs",repairs}};
 }
 
 static bool under(const fs::path&p,const fs::path&root){auto relative=fs::weakly_canonical(p).lexically_relative(fs::weakly_canonical(root));return !relative.empty()&&*relative.begin()!="..";}
 static bool profileHelperAuthorized(const fs::path&path){
  struct stat st{};
  return !lstat(path.c_str(),&st)&&S_ISREG(st.st_mode)&&st.st_uid==0&&(st.st_mode&S_ISUID)&&!(st.st_mode&0022);
+}
+// True when any GPU driver advertises a named VR power profile.
+static bool vrProfileAdvertised(){
+ std::error_code ec;
+ for(const auto&node:fs::directory_iterator("/sys/class/drm",ec)){
+  if(node.path().filename().string().rfind("renderD",0))continue;
+  std::ifstream file(node.path()/"device/pp_power_profile_mode");
+  if(vrProfile::parse({std::istreambuf_iterator<char>(file),{}}).vr>=0)return true;
+ }
+ return false;
+}
+// The profile control is root-owned, so authorization needs an administrator
+// once per helper build. Ask within the install flow, only where it matters.
+static bool authorizeProfileHelper(const fs::path&helper){
+ if(profileHelperAuthorized(helper))return true;
+ if(!vrProfileAdvertised())return false;
+ std::fputs("Authorizing the VR power-profile helper (administrator password requested)...\n",stderr);
+ const pid_t child=fork();
+ if(!child){execlp("pkexec","pkexec",helper.c_str(),"--authorize",nullptr);_exit(127);}
+ if(child>0)while(waitpid(child,nullptr,0)<0&&errno==EINTR){}
+ return profileHelperAuthorized(helper);
 }
 static bool verifyPayload(){auto root=appDir();auto payload=readJson(root/"payload.json");if(!payload.contains("files"))throw std::runtime_error("Payload manifest missing; use the AppImage to install");for(auto&file:payload["files"]){auto path=root/file["path"].get<std::string>();if(!under(path,root)||digest(path)!=file["sha256"].get<std::string>())throw std::runtime_error("Payload integrity check failed: "+path.string());}return true;}
 
@@ -363,6 +403,33 @@ static json repairSteamVRFile(const SteamVRFileRepair& repair, const std::string
  return {{"state", apply ? "repaired" : "stock"}, {"path", path.string()}, {"changed", true}, {"sha256", picosha2::hash256_hex_string(after)}};
 }
 
+
+static fs::path openvrPaths(){return xdg("XDG_CONFIG_HOME",home()/".config")/"openvr/openvrpaths.vrpath";}
+static bool managedDriverEntry(const json&entry,const fs::path&managedPrefix){
+ return entry.is_string()&&fs::path(entry.get<std::string>()).filename()==vrserverDriverName&&
+        under(entry.get<std::string>(),managedPrefix/"lib/wmr-gpu-bridge");
+}
+// Replaces every package-owned driver entry with `directory` (empty: unregister); other drivers stay.
+static json registerVrserverDriver(const fs::path&directory,const fs::path&managedPrefix){
+ const auto file=openvrPaths();
+ if(!fs::is_regular_file(file))return {{"path",file.string()},{"registered",false}};
+ auto paths=json::parse(read(file));
+ auto&drivers=paths["external_drivers"];
+ json kept=json::array();
+ if(drivers.is_array())for(const auto&entry:drivers)if(!managedDriverEntry(entry,managedPrefix))kept.push_back(entry);
+ if(!directory.empty())kept.push_back(directory.string());
+ if(kept!=drivers&&!(drivers.is_null()&&kept.empty())){drivers=kept;write(file,paths.dump(1,'\t')+"\n");}
+ return {{"path",file.string()},{"registered",!directory.empty()}};
+}
+static bool vrserverDriverRegistered(const fs::path&directory){
+ const auto drivers=readJson(openvrPaths()).value("external_drivers",json::array());
+ return std::find(drivers.begin(),drivers.end(),json(directory.string()))!=drivers.end();
+}
+// Removes `directory` and its parents while they are empty, stopping at `stop`.
+static void removeEmptyParents(fs::path directory,const fs::path&stop){
+ std::error_code ec;
+ while(directory!=stop&&directory.has_relative_path()&&fs::remove(directory,ec))directory=directory.parent_path();
+}
 static fs::path steamDesktop(){return xdg("XDG_DATA_HOME",prefix()/"share")/"applications/wmr-gpu-bridge-steam.desktop";}
 // The legacy standalone adapter has its own receipt. Migrate only its exact,
  // receipt-owned files and keep the bridge's removal protocol unchanged.
@@ -400,14 +467,16 @@ static const Patch patches[]={
  {"001","Descriptor cache ownership","descriptor-arena.enabled","Prevents descriptor-pool exhaustion; owns, frees and reclaims backing allocations."},
  {"002","Shader/layout compatibility","shader-compat.enabled","Repairs the recognized incompatible SteamVR shader and layout when present."},
  {"006","Upload staging retirement","transfer-ring.enabled","Retires completed uploads safely, preventing staging-buffer exhaustion and related compositor crashes."},
- {"009","Shared resource release","shared-resource-release.enabled","Guards recognized SteamVR shared-resource cleanup against stale virtual dispatch."}
+ {"009","Shared resource release","shared-resource-release.enabled","Guards recognized SteamVR shared-resource cleanup against stale virtual dispatch."},
+ {"010","Camera status reply","camera-status.enabled","Prevents the vrserver crash when recentering, Room View or Room Setup query an inactive headset camera."},
+ {"011","VR overlay texture release","overlay-texture-release.enabled","Prevents the Steam web helper crash (Steam restarting its window) after a game exits in VR."}
 };
 static fs::path patchDirectory(){return prefix()/"lib/wmr-gpu-bridge/patches";}
 static bool patchOn(const Patch&p){auto text=read(patchDirectory()/p.file);return text=="1\n"||text=="1";}
 static void patchHelp(){
  const char*rule="------------------------------------------------------------------------";
  std::cout<<rule<<"\nSteamVR patches (independent of the display bridge)\n"<<rule<<"\n\n"
-          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4]\n\n"
+          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]\n\n"
           <<"Restart SteamVR to apply changes.\n\n";
  for(size_t i=0;i<sizeof(patches)/sizeof(patches[0]);++i){
   const auto&p=patches[i];
@@ -419,7 +488,7 @@ static void patchHelp(){
 }
 static json togglePatches(std::string target){
  if(target.rfind("SVR-",0)==0)target.erase(0,4);
- if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";
+ if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";else if(target=="5")target="010";else if(target=="6")target="011";
  if(target!="all"&&std::none_of(std::begin(patches),std::end(patches),[&](const Patch&p){return target==p.id;}))throw std::runtime_error("Unknown patch ID; use --toggle-patches help");
  ManagerLock lock;auto receiptFile=state()/"install-receipt.json";auto receipt=readJson(receiptFile);
  if(!receipt.contains("files"))throw std::runtime_error("Install the AppImage before changing patches");
@@ -504,17 +573,20 @@ static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();f
   if(old!=files.end()&&old->second.value("sha256","")!=hash)owned["previous_sha256"]=old->second["sha256"];
   files[path.string()]=owned;persistReceipt();
  };
- std::vector<std::pair<fs::path,fs::path>>copies={{root/"usr/lib/libmuxless_vr_bridge.so",libdir/"libmuxless_vr_bridge.so"},{root/"usr/lib/libsteamvr_runtime_patches.so",libdir/"libsteamvr_runtime_patches.so"},{root/"usr/bin/wmr-gpu-bridge",prefix()/"bin/wmr-gpu-bridge"},{root/"usr/bin/muxless-vr-bridge-manager",libdir/"muxless-vr-bridge-manager"},{root/"usr/bin/muxless-vr-bridge-probe",libdir/"muxless-vr-bridge-probe"},{root/"usr/bin/muxless-vr-profile",libdir/"muxless-vr-profile"}};
+ std::vector<std::pair<fs::path,fs::path>>copies={{root/"usr/lib/libmuxless_vr_bridge.so",libdir/"libmuxless_vr_bridge.so"},{root/"usr/lib/libsteamvr_runtime_patches.so",libdir/"libsteamvr_runtime_patches.so"},{root/"usr/bin/wmr-gpu-bridge",prefix()/"bin/wmr-gpu-bridge"},{root/"usr/bin/muxless-vr-bridge-manager",libdir/"muxless-vr-bridge-manager"},{root/"usr/bin/muxless-vr-bridge-probe",libdir/"muxless-vr-bridge-probe"},{root/"usr/bin/muxless-vr-profile",libdir/"muxless-vr-profile"},
+  {root/"usr/lib/steamvr-driver/driver.vrdrivermanifest",vrserverDriverDirectory(libdir)/"driver.vrdrivermanifest"},
+  {root/"usr/lib/steamvr-driver/driver_muxless_steamvr_patches.so",vrserverDriverDirectory(libdir)/"bin/linux64/driver_muxless_steamvr_patches.so"}};
  for(auto&pair:copies){
   const auto hash=digest(pair.first);
   const bool keepAuthorized=pair.second.filename()=="muxless-vr-profile"&&profileHelperAuthorized(pair.second)&&digest(pair.second)==hash;
   record(pair.second,hash);
   if(!keepAuthorized)copyManaged(pair.first,pair.second);
  }
+ const bool profileAuthorized=authorizeProfileHelper(libdir/"muxless-vr-profile");
  auto manifest=managedManifest(libdir);
  for(const auto&p:patches){
   auto path=patchDirectory()/p.file;
-  if(!fs::exists(path)){std::string text="0\n";record(path,picosha2::hash256_hex_string(text));write(path,text);}
+  if(!fs::exists(path)){std::string text="1\n";record(path,picosha2::hash256_hex_string(text));write(path,text);}
  }
  // Diagnostic observer is never activated by release toggles.
  auto observer=patchDirectory()/"descriptor-observer.enabled";std::string observerText="0\n";
@@ -522,24 +594,25 @@ static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();f
  auto manifestText=manifest.dump(2)+"\n";record(manifestPath(),picosha2::hash256_hex_string(manifestText));write(manifestPath(),manifestText);
  auto configFile=config()/"settings.conf";if(fs::exists(configFile)&&!fs::exists(state()/"configuration-before-appimage.conf"))write(state()/"configuration-before-appimage.conf",read(configFile));auto settings=read(configFile);settings=bridgeSettings::set(settings,"enabled","1",true);write(configFile,settings);
  auto launchChanges=configureSteam();
+ auto driverRegistration=registerVrserverDriver(vrserverDriverDirectory(libdir),prefix());
  for(auto it=files.begin();it!=files.end();){
   fs::path path=it->first;
   if(under(path,prefix()/"lib/wmr-gpu-bridge")&&!under(path,libdir)&&!under(path,patchDirectory())){
    auto status=fs::symlink_status(path);
    if(status.type()==fs::file_type::not_found||ownedFile(path,status,it->second)){
     if(status.type()!=fs::file_type::not_found)fs::remove(path);
-    std::error_code ec;fs::remove(path.parent_path(),ec);it=files.erase(it);continue;
+    removeEmptyParents(path.parent_path(),prefix()/"lib/wmr-gpu-bridge");it=files.erase(it);continue;
    }
   }
   ++it;
  }
- for(auto&f:files){f.second.erase("previous_sha256");f.second.erase("previous_target");}receipt={{"launch_options",launchChanges},{"schema",1},{"version",MUXLESS_VR_BRIDGE_VERSION},{"prefix",prefix().string()},{"manifest",manifestPath().string()},{"files",json::array()}};// Compatibility ABI: unlink desktop alias before removing its payload.
+ for(auto&f:files){f.second.erase("previous_sha256");f.second.erase("previous_target");}receipt={{"launch_options",launchChanges},{"steamvr_driver",driverRegistration},{"schema",1},{"version",MUXLESS_VR_BRIDGE_VERSION},{"prefix",prefix().string()},{"manifest",manifestPath().string()},{"files",json::array()}};// Compatibility ABI: unlink desktop alias before removing its payload.
  receipt["removal_protocol"]=1;
  if(files.count(desktop.string()))receipt["files"].push_back(files.at(desktop.string()));
  for(auto&f:files)if(f.first!=desktop.string())receipt["files"].push_back(f.second);
  write(state()/"install-receipt.json",receipt.dump(2)+"\n");
  for(const auto& path:legacyShaderFiles())fs::remove(path);
- return {{"installed",true},{"version",MUXLESS_VR_BRIDGE_VERSION},{"launch_option","\""+(prefix()/"bin/wmr-gpu-bridge").string()+"\" %command%"},{"launch_options",launchChanges},{"note",processes("steam").empty()?"per-user activation installed; review launch_options for changes or manual configuration notes":"per-user activation installed; Steam is running so launch options were not edited. Fully quit Steam and rerun --install to preserve and wrap its existing driver launcher"}};
+ return {{"installed",true},{"version",MUXLESS_VR_BRIDGE_VERSION},{"launch_option","\""+(prefix()/"bin/wmr-gpu-bridge").string()+"\" %command%"},{"launch_options",launchChanges},{"steamvr_driver",driverRegistration},{"vr_profile_helper",profileAuthorized?"authorized":"not authorized"},{"note",processes("steam").empty()?"per-user activation installed; review launch_options for changes or manual configuration notes":"per-user activation installed; Steam is running so launch options were not edited. Fully quit Steam and rerun --install to preserve and wrap its existing driver launcher"}};
 }
 static json verify(){json report={{"checks",json::array()},{"runtime",runtimeStatus()}};auto receipt=readJson(state()/"install-receipt.json");if(!receipt.contains("files")){check(report,"installation receipt","error","missing; install using AppImage");return report;}for(auto&f:receipt["files"]){fs::path path=f["path"].get<std::string>();bool ok=fs::is_regular_file(path)&&digest(path)==f["sha256"].get<std::string>();check(report,path.string(),ok?"ok":"error",ok?"checksum matches":"missing or changed");}auto manifest=readJson(manifestPath());json layers=manifest.value("layers",json::array());if(manifest.contains("layer"))layers.push_back(manifest["layer"]);
  const bool correctRegistration=manifest==managedManifest(libraryDirectory());
@@ -549,7 +622,14 @@ static json verify(){json report={{"checks",json::array()},{"runtime",runtimeSta
  const auto helper=libraryDirectory()/"muxless-vr-profile";
  const bool authorized=profileHelperAuthorized(helper);
  check(report,"VR workload profile helper",authorized?"ok":"warn",authorized?
-       "Authorized for driver-advertised VR mode":"Optional helper authorization is missing; see runtime/README.md");
+       "Authorized for driver-advertised VR mode":"Not authorized; rerun --install and approve the administrator prompt");
+ const auto driver=vrserverDriverDirectory(libraryDirectory());
+ const auto driverLibrary=driver/"bin/linux64/driver_muxless_steamvr_patches.so";
+ const bool registered=vrserverDriverRegistered(driver);
+ check(report,"SteamVR server repair driver registration",registered?"ok":"warn",registered?
+       "Registered for vrserver repairs ("+driver.string()+")":"Not registered in "+openvrPaths().string()+"; vrserver repairs (SVR-010) are inactive. Quit SteamVR and rerun --install");
+ {void*handle=dlopen(driverLibrary.c_str(),RTLD_NOW|RTLD_LOCAL);bool ok=handle&&dlsym(handle,"HmdDriverFactory");
+  check(report,"SteamVR server repair driver",ok?"ok":"error",ok?"library dependencies resolve and driver entry point exists":(handle?"entry point missing":dlerror()));if(handle)dlclose(handle);}
  verifySteamLaunch(report);return report;}
 // Removal protocol 1: schema-1 receipts remain readable by legacy AppImages.
 // New metadata is additive; paths and receipt order are part of the ABI.
@@ -594,14 +674,15 @@ static json uninstall(){
  // named by a receipt. No GPU probe, payload or Oasis is needed for removal.
  auto configFile=config()/"settings.conf";write(configFile,bridgeSettings::set(read(configFile),"enabled","0"));
  for(auto file:steamConfigurations()){auto slot=launchSlot(read(file));auto cleaned=removeWrapper(slot.value,managedPrefix/"bin/wmr-gpu-bridge");if(cleaned!=slot.value)setLaunch(file,cleaned);}
+ auto driverRegistration=registerVrserverDriver({},managedPrefix);
  json kept=json::array(),removed=json::array();
  for(auto&f:receipt["files"]){
   fs::path p=f["path"].get<std::string>();auto status=fs::symlink_status(p);if(status.type()==fs::file_type::not_found)continue;
-  if(ownedFile(p,status,f)){fs::remove(p);removed.push_back(p.string());std::error_code ec;if(lexicallyUnder(p,managedPrefix/"lib/wmr-gpu-bridge"))fs::remove(p.parent_path(),ec);}
+  if(ownedFile(p,status,f)){fs::remove(p);removed.push_back(p.string());if(lexicallyUnder(p,managedPrefix/"lib/wmr-gpu-bridge"))removeEmptyParents(p.parent_path(),managedPrefix/"lib/wmr-gpu-bridge");}
   else kept.push_back(p.string());
  }
  if(kept.empty())fs::remove(receiptFile);
- return {{"removed",removed},{"preserved_modified_files",kept},{"logs_preserved",(state()/"runs").string()},{"removal_protocol",1},{"note","Shim disabled and launch integration removed; modified files and logs preserved. Other Steam arguments, drivers, calibration, udev and Bluetooth untouched."}};
+ return {{"removed",removed},{"preserved_modified_files",kept},{"steamvr_driver",driverRegistration},{"logs_preserved",(state()/"runs").string()},{"removal_protocol",1},{"note","Shim disabled and launch integration removed; modified files and logs preserved. Other Steam arguments, drivers, calibration, udev and Bluetooth untouched."}};
 }
 static void print(const json&r,bool machine){if(machine){std::cout<<r.dump(2)<<"\n";return;}if(r.contains("checks"))for(auto&c:r["checks"])std::cout<<"["<<c["level"].get<std::string>()<<"] "<<c["name"].get<std::string>()<<": "<<c["detail"].get<std::string>()<<"\n";if(r.contains("paths"))std::cout<<"Paths:\n"<<r["paths"].dump(2)<<"\n";if(r.contains("runtime"))std::cout<<"Runtime:\n"<<r["runtime"].dump(2)<<"\n";if(!r.contains("checks"))std::cout<<r.dump(2)<<"\n";}
 static void logs(bool follow){fs::path selected;uintmax_t offset=0;for(;;){auto list=runs();fs::path latest;if(!list.empty()){fs::file_time_type time=fs::file_time_type::min();for(auto&e:fs::directory_iterator(list[0]))if(e.path().extension()==".log"&&fs::last_write_time(e.path())>time){latest=e.path();time=fs::last_write_time(e.path());}}if(!latest.empty()){if(latest!=selected){selected=latest;offset=0;std::cout<<"--- "<<selected<<" ---\n";}auto size=fs::file_size(selected);if(size<offset)offset=0;std::ifstream f(selected);f.seekg(offset);std::string chunk(std::istreambuf_iterator<char>(f),{});std::cout<<chunk<<std::flush;offset=size;}else if(!follow){std::cout<<"No managed SteamVR runs yet.\n";}if(!follow)break;std::this_thread::sleep_for(std::chrono::milliseconds(250));}}
@@ -624,7 +705,7 @@ int main(int argc,char**argv){try{
   }
  }
  if(operation=="--version"){std::cout<<MUXLESS_VR_BRIDGE_VERSION<<"\n";return 0;}
- if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4]\n          --steamvr-tuning\n          --room-setup-fix [status | apply | restore]\n          --pipewire-audio-fix [status | apply | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
+ if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]\n          --steamvr-tuning\n          --room-setup-fix [status | apply | restore]\n          --pipewire-audio-fix [status | apply | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
  if(operation=="--toggle-patches"){
   if(target=="help"){patchHelp();return 0;}print(togglePatches(target),machine);return 0;
  }

@@ -543,7 +543,7 @@ void FrameRing::Impl::initialize(const VkSwapchainCreateInfoKHR &ci, Transport k
     if (residencyPath && *residencyPath)
         residency = std::make_unique<ResidencyObserver>(vk);
     if (const auto *path = std::getenv("V3_COPY_TIMING"); path && *path) {
-        copyTrace = std::fopen(path, "a");
+        copyTrace = std::fopen(path, "ae");
         if (!copyTrace)
             throw std::runtime_error("Cannot open the GPU copy trace");
         if (std::fseek(copyTrace, 0, SEEK_END) == 0 && std::ftell(copyTrace) == 0)
@@ -551,7 +551,7 @@ void FrameRing::Impl::initialize(const VkSwapchainCreateInfoKHR &ci, Transport k
         queriesPerSlot = 4;
     }
     if (const auto *path = std::getenv("V3_TRACE"); path && *path) {
-        trace = std::fopen(path, "a");
+        trace = std::fopen(path, "ae");
         if (!trace)
             throw std::runtime_error("Cannot open the benchmark trace");
         std::setvbuf(trace, traceBuffer.data(), _IOFBF, traceBuffer.size());
@@ -563,7 +563,8 @@ void FrameRing::Impl::initialize(const VkSwapchainCreateInfoKHR &ci, Transport k
 
     const auto *gpuTimestamps = std::getenv("V3_GPU_TIMESTAMPS");
     const bool queryTiming = !gpuTimestamps || std::strcmp(gpuTimestamps, "0") != 0;
-    if ((trace || copyTrace) && queryTiming) {
+    // Copy timestamps also pace the headset display, so they are not tracing.
+    if ((headset || trace || copyTrace) && queryTiming) {
         VkPhysicalDeviceProperties properties{};
         VK_P(GetPhysicalDeviceProperties)(vk.physical, &properties);
         timestampPeriod = properties.limits.timestampPeriod;
@@ -1151,9 +1152,11 @@ void FrameRing::Impl::feedback() {
         completedId = std::max(completedId, sample.id);
         if (headset)
             traceWsi("feedback", event.frameId, sample.legacyId, sample.id, event.sequence);
+        finishSample(slots[sample.slot], sample);
+        if (headset && sample.gpu)
+            headset->copyTime(sample.gpu);
         if (!trace && !copyTrace)
             continue;
-        finishSample(slots[sample.slot], sample);
         if (copyTrace)
             writeCopySample(sample, event);
         if (trace)
@@ -1338,32 +1341,16 @@ VkResult FrameRing::present(VkQueue queue, const VkPresentInfoKHR &info) {
     if (s.headset)
         traceWsi("present_begin", info.pImageIndices[0]);
     const std::lock_guard lock(s.state);
-    if (s.fault != VK_SUCCESS)
-        return s.fault;
     const uint32_t index = info.pImageIndices[0];
     if (index >= s.slots.size() || !s.slots[index].acquired)
         return VK_ERROR_INITIALIZATION_FAILED;
     auto &slot = s.slots[index];
-    uint64_t legacyId = 0, id = 0;
-    for (auto *p = static_cast<const VkBaseInStructure *>(info.pNext); p; p = p->pNext) {
-        if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
-            const auto &ids = *reinterpret_cast<const VkPresentIdKHR *>(p);
-            if (ids.swapchainCount != info.swapchainCount)
-                return VK_ERROR_INITIALIZATION_FAILED;
-            legacyId = ids.pPresentIds ? ids.pPresentIds[0] : 0;
-        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
-            const auto &ids = *reinterpret_cast<const VkPresentId2KHR *>(p);
-            if (ids.swapchainCount != info.swapchainCount)
-                return VK_ERROR_INITIALIZATION_FAILED;
-            id = ids.pPresentIds ? ids.pPresentIds[0] : 0;
-        } else {
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
     s.waits.clear();
     for (uint32_t i = 0; i < info.waitSemaphoreCount; ++i)
         s.waits.push_back(semaphoreInfo(info.pWaitSemaphores[i], 0));
-    if (s.presenter->closeRequested()) {
+    // A present that is not displayed still consumes the app's waits and
+    // returns the image, so neither a semaphore nor a slot leaks.
+    const auto abandon = [&](VkResult code) {
         if (!s.waits.empty()) {
             const auto result = s.submit(queue, VK_NULL_HANDLE, s.waits.size(), s.waits.data(),
                                          0, nullptr, VK_NULL_HANDLE);
@@ -1371,12 +1358,40 @@ VkResult FrameRing::present(VkQueue queue, const VkPresentInfoKHR &info) {
                 return result == VK_ERROR_DEVICE_LOST ? s.fail(result) : result;
         }
         slot.acquired = false;
-        return VK_ERROR_OUT_OF_DATE_KHR;
+        return code;
+    };
+    if (s.fault != VK_SUCCESS)
+        return abandon(s.fault);
+    uint64_t legacyId = 0, id = 0;
+    for (auto *p = static_cast<const VkBaseInStructure *>(info.pNext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            const auto &ids = *reinterpret_cast<const VkPresentIdKHR *>(p);
+            if (ids.swapchainCount != info.swapchainCount)
+                return abandon(VK_ERROR_SURFACE_LOST_KHR);
+            legacyId = ids.pPresentIds ? ids.pPresentIds[0] : 0;
+        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
+            const auto &ids = *reinterpret_cast<const VkPresentId2KHR *>(p);
+            if (ids.swapchainCount != info.swapchainCount)
+                return abandon(VK_ERROR_SURFACE_LOST_KHR);
+            id = ids.pPresentIds ? ids.pPresentIds[0] : 0;
+        } else {
+            // The bridge cannot honour an unknown present request; report it once
+            // with a result vkQueuePresentKHR may return.
+            static std::once_flag logged;
+            std::call_once(logged, [&] {
+                std::fprintf(stderr, "wmr-v3: QueuePresent: unsupported present structure %d\n", int(p->sType));
+            });
+            return abandon(VK_ERROR_SURFACE_LOST_KHR);
+        }
     }
+    if (s.presenter->closeRequested())
+        return abandon(VK_ERROR_OUT_OF_DATE_KHR);
     const bool tracing = s.trace || s.copyTrace;
     const uint64_t before = tracing ? monotonic() : 0;
     const auto copyQueue = s.copyQueue ? s.copyQueue : queue;
-    auto nextPoint = slot.point + 1;
+    // A relay or copy abandoned after a relay advanced the timeline past
+    // slot.point; new values stay above both.
+    auto nextPoint = std::max(slot.point, slot.relayPoint) + 1;
     if (copyQueue != queue && s.waits.empty()) {
         // A wait-less present still follows the renderer's queue. Relay that
         // queue order before the copy queue can read the local render image.
@@ -1385,7 +1400,7 @@ VkResult FrameRing::present(VkQueue queue, const VkPresentInfoKHR &info) {
         auto result = s.submit(queue, VK_NULL_HANDLE, slot.point ? 1 : 0, slot.point ? &retired : nullptr,
                                1, &rendered, VK_NULL_HANDLE);
         if (result != VK_SUCCESS)
-            return result == VK_ERROR_DEVICE_LOST ? s.fail(result) : result;
+            return result == VK_ERROR_DEVICE_LOST ? s.fail(result) : abandon(result);
         slot.relayPoint = rendered.value;
         s.waits.push_back(rendered);
     }
@@ -1395,8 +1410,8 @@ VkResult FrameRing::present(VkQueue queue, const VkPresentInfoKHR &info) {
                            slot.point ? slot.presentAgain : slot.presentFirst,
                            s.waits.size(), s.waits.data(), s.headset ? signals.size() : 1,
                            s.headset ? signals.data() : &retired, VK_NULL_HANDLE);
-    if (result != VK_SUCCESS)
-        return s.fail(result);
+    if (result != VK_SUCCESS)  // Out-of-memory is transient; only device loss is final.
+        return result == VK_ERROR_DEVICE_LOST ? s.fail(result) : abandon(result);
     slot.point = nextPoint;
     slot.acquired = false;
     slot.frame = ++s.frame;

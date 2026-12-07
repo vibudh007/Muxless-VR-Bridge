@@ -212,6 +212,10 @@ bool hasExtension(const std::vector<VkExtensionProperties> &extensions, const ch
     });
 }
 
+bool hasName(const std::vector<const char *> &names, const char *name) {
+    return std::any_of(names.begin(), names.end(), [name](const char *entry) { return !std::strcmp(entry, name); });
+}
+
 const char *copyClockExtension(const Vulkan &vk, const std::vector<VkExtensionProperties> &extensions) {
     const auto *trace = std::getenv("V3_COPY_TIMING");
     if (!trace || !*trace)
@@ -398,6 +402,10 @@ ENTRY VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDevice
         std::vector<VkDeviceQueueCreateInfo> queues;
         std::vector<float> acquirePriorities;
         std::vector<float> copyPriorities;
+        VkDeviceCreateInfo prioritized{};
+        std::vector<VkDeviceQueueCreateInfo> prioritizedQueues;
+        std::vector<VkDeviceQueueGlobalPriorityCreateInfoEXT> globalPriorities;
+        std::vector<const char *> prioritizedExtensions;
         uint32_t acquireIndex = 0;
         uint32_t copyIndex = 0;
         bool privateCopy = false;
@@ -458,16 +466,13 @@ ENTRY VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDevice
                         std::fprintf(stderr, "wmr-v3: preflight device: missing required extension %s\n", extension.name);
                         missing = true;
                     }
-                } else if (std::none_of(extensions.begin(), extensions.end(), [&](const char *e) {
-                        return !std::strcmp(e, extension.name);
-                    }))
+                } else if (!hasName(extensions, extension.name))
                     extensions.push_back(extension.name);
             }
             if (missing)
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             calibration = copyClockExtension(d->vk, available);
-            if (calibration && std::none_of(extensions.begin(), extensions.end(),
-                                            [&](auto e) { return !std::strcmp(e, calibration); }))
+            if (calibration && !hasName(extensions, calibration))
                 extensions.push_back(calibration);
             request.enabledExtensionCount = extensions.size();
             request.ppEnabledExtensionNames = extensions.data();
@@ -646,8 +651,65 @@ ENTRY VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDevice
                 timeline.pNext = const_cast<void *>(request.pNext);
                 request.pNext = &timeline;
             }
+            // The headset copy waits for the compositor's frame, and that frame
+            // queues behind the game's GPU work. Ask for high GPU priority on the
+            // compositor's queues (the copy shares them).
+            const auto *priorityExtension =
+                hasExtension(available, "VK_KHR_global_priority") ? "VK_KHR_global_priority" :
+                hasExtension(available, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME :
+                nullptr;
+            // Queues of one family must share a priority, so any priority the
+            // compositor chose leaves all its queues as requested.
+            const auto chosePriority = [](const VkDeviceQueueCreateInfo &queue) {
+                for (auto *p = static_cast<const VkBaseInStructure *>(queue.pNext); p; p = p->pNext)
+                    if (p->sType == VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT)
+                        return true;
+                return false;
+            };
+            // A driver may keep internal queues at the default priority: RADV's
+            // cross-GPU present blit does, and crashes when no requested queue
+            // created that priority's context. So one idle default-priority queue
+            // goes in a family the compositor leaves unused; without such a
+            // family the priorities stay as requested.
+            uint32_t idleFamily = 0;
+            while (idleFamily < count &&
+                   ((families[idleFamily].queueFlags &
+                     (VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_PROTECTED_BIT)) ||
+                    std::any_of(queues.begin(), queues.end(),
+                                [&](const auto &queue) { return queue.queueFamilyIndex == idleFamily; })))
+                ++idleFamily;
+            if (priorityExtension && idleFamily < count &&
+                std::none_of(queues.begin(), queues.end(), chosePriority)) {
+                prioritizedQueues = queues;
+                globalPriorities.reserve(queues.size());
+                for (auto &queue : prioritizedQueues) {
+                    globalPriorities.push_back({VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
+                                                queue.pNext, VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT});
+                    queue.pNext = &globalPriorities.back();
+                }
+                static constexpr float idlePriority = 0.0f;
+                prioritizedQueues.push_back({VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, idleFamily, 1,
+                                             &idlePriority});
+                prioritizedExtensions = extensions;
+                if (!hasName(prioritizedExtensions, priorityExtension))
+                    prioritizedExtensions.push_back(priorityExtension);
+                prioritized = request;
+                prioritized.queueCreateInfoCount = prioritizedQueues.size();
+                prioritized.pQueueCreateInfos = prioritizedQueues.data();
+                prioritized.enabledExtensionCount = prioritizedExtensions.size();
+                prioritized.ppEnabledExtensionNames = prioritizedExtensions.data();
+            }
         }
-        const auto result = create(physical, &request, allocator, out);
+        // Raising GPU priority needs privilege on most drivers. A refusal fails
+        // device creation, so the original request follows.
+        auto result = VK_ERROR_INITIALIZATION_FAILED;
+        if (!globalPriorities.empty()) {
+            result = create(physical, &prioritized, allocator, out);
+            std::fprintf(stderr, "wmr-v3: preflight GPU queue priority: %s\n",
+                         result == VK_SUCCESS ? "high" : "default (high refused)");
+        }
+        if (result != VK_SUCCESS)
+            result = create(physical, &request, allocator, out);
         if (result != VK_SUCCESS) {
             if (enabled())
                 std::fprintf(stderr, "wmr-v3: preflight device: downstream vkCreateDevice returned %d\n", result);
@@ -799,7 +861,6 @@ ENTRY VkResult VKAPI_CALL createSwapchain(VkDevice device, const VkSwapchainCrea
                                                       d->copyQueue, d->copyFamily, lease,
                                                       d->privateQueueMutex, d->appFamilies);
         const auto handle = reinterpret_cast<VkSwapchainKHR>(ring.get());
-        const auto display = lease.fd >= 0 ? headsetDisplayForSurface(ci->surface) : VK_NULL_HANDLE;
         {
             const std::unique_lock lock(objects);
             rings.emplace(handle, ring);
@@ -807,7 +868,7 @@ ENTRY VkResult VKAPI_CALL createSwapchain(VkDevice device, const VkSwapchainCrea
                 for (auto image : ring->images())
                     ringImages.emplace(image, ring);
                 if (lease.fd >= 0)
-                    activeHeadsetRings.emplace(key, ActiveOutput{device, ci->surface, display, ring});
+                    activeHeadsetRings.emplace(key, ActiveOutput{device, ci->surface, lease.display, ring});
             } catch (...) {
                 for (auto image : ring->images())
                     ringImages.erase(image);
@@ -1330,6 +1391,8 @@ PFN_vkVoidFunction layerHook(const char *name) {
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL layerGDPA(VkDevice device, const char *name) {
+    if (name && !std::strcmp(name, "vkGetDeviceProcAddr"))
+        return reinterpret_cast<PFN_vkVoidFunction>(layerGDPA);
     const auto d = deviceFor(device);
     if (!d || !name)
         return nullptr;

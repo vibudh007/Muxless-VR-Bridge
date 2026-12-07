@@ -50,6 +50,8 @@ cxx=${CXX:-c++}
     -o "$out/libmuxless_vr_bridge.so"
 "$cxx" "${flags[@]}" "${shared[@]}" patches/steamvr/layer.cpp -pthread -Wl,-z,nodelete \
     -o "$out/libsteamvr_runtime_patches.so"
+"$cxx" "${flags[@]}" "${shared[@]}" -fno-rtti -fno-exceptions -Wl,--as-needed \
+    patches/steamvr/vrserver_driver.cpp -pthread -o "$out/driver_muxless_steamvr_patches.so"
 "$cxx" "${flags[@]}" shim/launcher.cpp "${filesystem[@]}" -o "$out/wmr-gpu-bridge"
 "$cxx" "${flags[@]}" shim/appimage/manager.cpp -ldl "${filesystem[@]}" -o "$out/muxless-vr-bridge-manager"
 "$cxx" "${flags[@]}" shim/appimage/probe.cpp -lvulkan -lwayland-client -o "$out/muxless-vr-bridge-probe"

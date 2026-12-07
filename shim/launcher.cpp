@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <unistd.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +9,8 @@
 #include <fstream>
 #include <chrono>
 #include <algorithm>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include "version.hpp"
 #include "gpu_launch.hpp"
 #include "third_party/nlohmann/json.hpp"
@@ -35,12 +38,35 @@ static void activate(const fs::path& root,const gpuLaunch::Plan&gpu) {
     auto config=root.parent_path()/"patches";
     setenv("MUXLESS_STEAMVR_PATCH_CONFIG",config.c_str(),1);
     bool enabled=false;
-    for(auto name:{"descriptor-arena","shader-compat","transfer-ring"}){
+    for(auto name:{"descriptor-arena","shader-compat","transfer-ring","shared-resource-release","overlay-texture-release"}){
         std::ifstream file(config/(std::string(name)+".enabled"));std::string value;
         std::getline(file,value);enabled|=value=="1";
     }
     if(enabled)setenv("MUXLESS_STEAMVR_PATCHES","1",1);
     else unsetenv("MUXLESS_STEAMVR_PATCHES");
+}
+// Selecting the GPU's VR power profile needs root, and Steam's sandbox ignores
+// setuid. So the host-side launcher starts the authorized helper's service
+// before Steam or SteamVR's container; the bridge leases it from inside
+// SteamVR, and it exits with the process this launcher becomes. When a service
+// already holds the GPU, a second one backs off on its policy lock.
+static void startProfileService(const fs::path&root,const gpuLaunch::Plan&gpu){
+    if(const char*v=getenv("MUXLESS_VR_PROFILE");v&&!strcmp(v,"0"))return;
+    const auto helper=root/"muxless-vr-profile";struct stat st{};
+    const auto&s=gpu.selector; // pci-DDDD_BB_DD_F
+    if(stat(helper.c_str(),&st)||st.st_uid!=0||!(st.st_mode&S_ISUID)||s.size()!=16||s.compare(0,4,"pci-"))return;
+    const auto node="/dev/dri/by-path/pci-"+s.substr(4,4)+":"+s.substr(9,2)+":"+s.substr(12,2)+"."+s.substr(15)+"-render";
+    const int render=open(node.c_str(),O_RDWR|O_CLOEXEC);
+    if(render<0)return;
+    const pid_t child=fork();
+    if(!child){
+        // The helper expects the render node as fd 3, open across exec.
+        if(render==3?fcntl(3,F_SETFD,0)==0:dup2(render,3)==3)
+            execl(helper.c_str(),helper.c_str(),"--serve",nullptr);
+        _exit(127);
+    }
+    close(render);
+    if(child>0)while(waitpid(child,nullptr,0)<0&&errno==EINTR){}
 }
 static void startLog(char**command) {
     const char *xdg=getenv("XDG_STATE_HOME"),*home=getenv("HOME");
@@ -60,7 +86,7 @@ static void startLog(char**command) {
 }
 int main(int argc,char**argv){try{
     if(argc<2||!strcmp(argv[1],"--help")){
-        std::puts("Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nUsage: wmr-gpu-bridge --steam [ARG...]\n       wmr-gpu-bridge --command COMMAND [ARG...]\n       wmr-gpu-bridge COMMAND [ARG...]\n       wmr-gpu-bridge --toggle-patches [help | all | 1 | 2 | 3 | 4]\n       wmr-gpu-bridge --steamvr-tuning\n       wmr-gpu-bridge --room-setup-fix [status | apply | restore]\n       wmr-gpu-bridge --pipewire-audio-fix [status | apply | restore]\n       wmr-gpu-bridge --doctor|--verify|--logs|--uninstall\nSteamVR launch option: /absolute/path/to/wmr-gpu-bridge %command%");return argc<2?2:0;
+        std::puts("Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nUsage: wmr-gpu-bridge --steam [ARG...]\n       wmr-gpu-bridge --command COMMAND [ARG...]\n       wmr-gpu-bridge COMMAND [ARG...]\n       wmr-gpu-bridge --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]\n       wmr-gpu-bridge --steamvr-tuning\n       wmr-gpu-bridge --room-setup-fix [status | apply | restore]\n       wmr-gpu-bridge --pipewire-audio-fix [status | apply | restore]\n       wmr-gpu-bridge --doctor|--verify|--logs|--uninstall\nSteamVR launch option: /absolute/path/to/wmr-gpu-bridge %command%");return argc<2?2:0;
     }
     if(!strcmp(argv[1],"--version")){std::puts(MUXLESS_VR_BRIDGE_VERSION);return 0;}
     auto root=installation();
@@ -77,7 +103,14 @@ int main(int argc,char**argv){try{
     if(steam)gpuLaunch::requireDgpuSteam(gpu);
     activate(root,gpu);
     std::fprintf(stderr,"Muxless VR Bridge: requested render GPU %s (%s, UUID %s)\n",gpu.name.c_str(),gpu.selector.c_str(),gpu.uuid.c_str());
+    startProfileService(root,gpu);
     if(steam){std::vector<char*>args{const_cast<char*>("steam")};for(int i=2;i<argc;i++)args.push_back(argv[i]);args.push_back(nullptr);execvp("steam",args.data());}
-    else execvp(argv[first],argv+first);
+    else{
+        // This path wraps SteamVR (its launch option), not games. Wine-based
+        // headset driver hosts otherwise log every stub call at high rates.
+        // Proton already defaults games to this; an explicit value is kept.
+        setenv("WINEDEBUG","-all",0);
+        execvp(argv[first],argv+first);
+    }
     std::perror("Cannot launch command");return 127;
 }catch(const std::exception&e){std::fprintf(stderr,"Muxless VR Bridge: %s\n",e.what());return 1;}}

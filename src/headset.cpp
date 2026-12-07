@@ -18,10 +18,15 @@
 #include <mutex>
 #include <new>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdexcept>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -279,12 +284,12 @@ struct HeadsetPresenter::Impl {
     };
     struct VblankRequest {
         std::shared_ptr<DisplayEvent> event;
-        uint64_t sequence{};
+        uint64_t deadline{};
     };
     AtomicProperties props;
     ScanoutResources resources;
 
-    Fd drm, stop;
+    Fd drm, stop, timer;
     uint32_t connector{}, crtc{}, plane{}, modeBlob{}, format{};
     drmModeModeInfo mode{};
     uint32_t refreshNs{};
@@ -302,6 +307,11 @@ struct HeadsetPresenter::Impl {
     std::unordered_map<uint64_t, VblankRequest> vblanks;
     mutable bool haveBase{};
     mutable uint64_t baseSequence{};
+    uint64_t copyPeakNs{};
+    // Deadline of the latest signalled event and the highest count reported:
+    // the counter agrees with fired events and never steps back as the lead moves.
+    uint64_t latchedNs{};
+    mutable uint64_t lastSequence{};
 
     ~Impl();
     void open(int leaseFd, uint32_t id, const drmModeModeInfo &);
@@ -313,8 +323,17 @@ struct HeadsetPresenter::Impl {
     void stopReader();
     void readEvents();
     void flipped(uint32_t sequence, uint64_t timestamp) noexcept;
-    void vblank(uint64_t cookie, uint64_t sequence, uint64_t timestamp) noexcept;
+    void signalDue() noexcept;
+    void armTimer() noexcept;
     void cancelVblanks() noexcept;
+
+    // The compositor sees a display that latches when the headset copy must
+    // already have finished: the CRTC vblank minus the recent copy peak and the
+    // scanout latch margin. Without a copy measurement it is the CRTC vblank.
+    uint64_t leadNs() const {
+        constexpr uint64_t latchMarginNs = 500'000;
+        return copyPeakNs ? std::min<uint64_t>(copyPeakNs + latchMarginNs, refreshNs / 2) : 0;
+    }
     void fail() noexcept {
         lost = true;
         cancelVblanks();
@@ -354,6 +373,9 @@ void HeadsetPresenter::Impl::open(int leaseFd, uint32_t id, const drmModeModeInf
     stop.value = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (stop.value < 0)
         drmError("Create headset event stop descriptor");
+    timer.value = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (timer.value < 0)
+        drmError("Create headset vblank timer");
 }
 
 void HeadsetPresenter::Impl::select(uint32_t fb, uint32_t fourcc) {
@@ -452,20 +474,21 @@ void HeadsetPresenter::Impl::clear(Slot &slot) noexcept {
 }
 
 void HeadsetPresenter::Impl::stopReader() {
-    if (reader.joinable()) {
-        {
-            std::unique_lock lock(mutex);
-            retiring = true;
-            cancelVblanks();
-            changed.notify_all();
-            wait(lock, uint64_t(refreshNs) * 4, [&] {
-                return lost || pending.slot < 0;
-            });
-            stopping = true;
-        }
-        while (eventfd_write(stop.value, 1) && errno == EINTR) {}
-        reader.join();
+    {
+        // Waiters must see retirement even when the reader never started.
+        std::unique_lock lock(mutex);
+        retiring = true;
+        cancelVblanks();
+        changed.notify_all();
+        if (!reader.joinable())
+            return;
+        wait(lock, uint64_t(refreshNs) * 4, [&] {
+            return lost || pending.slot < 0;
+        });
+        stopping = true;
     }
+    while (eventfd_write(stop.value, 1) && errno == EINTR) {}
+    reader.join();
 }
 
 void HeadsetPresenter::Impl::disable() noexcept {
@@ -530,8 +553,27 @@ void HeadsetPresenter::Impl::flipped(uint32_t sequence, uint64_t timestamp) noex
     changed.notify_all();
 }
 
+namespace {
+// This thread turns KMS events into the compositor's vblank fences, so
+// background CPU load must not delay it. It does little work per event, which
+// makes real-time round-robin safe; without that privilege, the strongest
+// permitted nice value.
+void prioritizeEventThread() {
+    pthread_setname_np(pthread_self(), "muxless-kms");
+    const sched_param realtime{1};
+    const char *policy = "default";
+    if (!pthread_setschedparam(pthread_self(), SCHED_RR, &realtime))
+        policy = "SCHED_RR";
+    else if (!setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), -10))
+        policy = "nice -10";
+    std::fprintf(stderr, "wmr-v3: headset event thread scheduling=%s\n", policy);
+}
+} // namespace
+
 void HeadsetPresenter::Impl::readEvents() {
-    // Only this thread reads the lease FD.
+    prioritizeEventThread();
+    // Only this thread reads events. Lease FD duplicates share one DRM file,
+    // so no other bridge code may read from any of them.
     static thread_local Impl *owner;
     owner = this;
     drmEventContext context{};
@@ -540,16 +582,20 @@ void HeadsetPresenter::Impl::readEvents() {
         if (reinterpret_cast<uintptr_t>(data) == owner->flipCookie && id == owner->crtc)
             owner->flipped(seq, uint64_t(sec) * 1'000'000'000 + uint64_t(usec) * 1000);
     };
-    context.sequence_handler = [](int, uint64_t sequence, uint64_t timestamp, uint64_t cookie) {
-        owner->vblank(cookie, sequence, timestamp);
-    };
-    pollfd descriptors[]{{drm.value, POLLIN, 0}, {stop.value, POLLIN, 0}};
+    pollfd descriptors[]{{drm.value, POLLIN, 0}, {stop.value, POLLIN, 0}, {timer.value, POLLIN, 0}};
     for (;;) {
-        const int result = poll(descriptors, 2, -1);
+        const int result = poll(descriptors, 3, -1);
         if (result < 0 && errno == EINTR)
             continue;
         if (descriptors[1].revents)
             return;
+        if (descriptors[2].revents & POLLIN) {
+            uint64_t expirations;
+            if (read(timer.value, &expirations, sizeof(expirations)) == sizeof(expirations)) {
+                const std::lock_guard lock(mutex);
+                signalDue();
+            }
+        }
         const auto events = descriptors[0].revents;
         if (result >= 0 && !(events & (POLLERR | POLLHUP | POLLNVAL))) {
             if (!(events & POLLIN))
@@ -566,27 +612,32 @@ void HeadsetPresenter::Impl::readEvents() {
 
 void HeadsetPresenter::Impl::cancelVblanks() noexcept {
     for (const auto &request : vblanks)
-        request.second.event->cancel();
+        request.second.event->signal();
     vblanks.clear();
 }
 
-void HeadsetPresenter::Impl::vblank(uint64_t cookie, uint64_t sequence, uint64_t timestamp) noexcept {
-    traceWsi("sequence_received", cookie, sequence, timestamp);
-    const std::lock_guard lock(mutex);
-    const auto request = vblanks.find(cookie);
-    if (request == vblanks.end())
-        return;
-    const auto target = request->second.sequence;
-    auto event = std::move(request->second.event);
-    vblanks.erase(request);
-    const int status = sequence < target ? -ERANGE : 0;
-    traceWsi("sequence_signal", cookie, sequence, timestamp, target, status);
-    if (status) {
-        event->cancel();
-        fail();
-    } else {
-        event->signal();
+void HeadsetPresenter::Impl::signalDue() noexcept {
+    const auto now = monotonicNs();
+    for (auto request = vblanks.begin(); request != vblanks.end();) {
+        if (request->second.deadline > now) {
+            ++request;
+            continue;
+        }
+        traceWsi("sequence_signal", request->first, request->second.deadline, now);
+        latchedNs = std::max(latchedNs, request->second.deadline);
+        request->second.event->signal();
+        request = vblanks.erase(request);
     }
+    armTimer();
+}
+
+void HeadsetPresenter::Impl::armTimer() noexcept {
+    uint64_t deadline = 0;
+    for (const auto &request : vblanks)
+        deadline = deadline ? std::min(deadline, request.second.deadline) : request.second.deadline;
+    itimerspec when{};
+    when.it_value = {time_t(deadline / 1'000'000'000), long(deadline % 1'000'000'000)};
+    timerfd_settime(timer.value, TFD_TIMER_ABSTIME, &when, nullptr);
 }
 
 HeadsetPresenter::HeadsetPresenter(int leaseFd, uint32_t connectorId,
@@ -661,11 +712,17 @@ void HeadsetPresenter::presentSyncFile(uint32_t index, uint64_t point, uint64_t 
     auto &s = *impl_;
     traceWsi("flip_begin", frameId, index, point);
     std::unique_lock lock(s.mutex);
-    s.wait(lock, uint64_t(s.refreshNs) * 16, [&] { return s.lost || s.retiring || s.pending.slot < 0; });
+    // KMS waits on the in-fence without a limit, so a pending flip only means
+    // the GPU has not finished the previous copy. Shader compilation, loading
+    // and recovery stalls are survivable; only a stall this long is a fault.
+    constexpr uint64_t flipStallLimitNs = 2'000'000'000;
+    s.wait(lock, flipStallLimitNs, [&] { return s.lost || s.retiring || s.pending.slot < 0; });
     if (s.retiring)
         throw std::runtime_error("The headset swapchain was replaced");
-    if (s.pending.slot >= 0)
+    if (s.pending.slot >= 0) {
         s.fail();
+        throw std::runtime_error("The previous headset flip did not complete within 2 s");
+    }
     if (s.lost)
         throw std::runtime_error("The headset lease was lost");
     if (index >= s.count || point <= s.slots[index].point || s.displayed == int(index) || syncFileFd < -1)
@@ -756,24 +813,28 @@ VkResult HeadsetPresenter::queueVblank(std::shared_ptr<DisplayEvent> event) {
         return VK_ERROR_OUT_OF_DATE_KHR;
     if (!s.active || !event)
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    try {
-        const auto request = s.vblanks.emplace(eventCookie(), Impl::VblankRequest{std::move(event)}).first;
-        const int status = drmCrtcQueueSequence(s.drm.value, s.crtc,
-                                               DRM_CRTC_SEQUENCE_RELATIVE | DRM_CRTC_SEQUENCE_NEXT_ON_MISS,
-                                               1, &request->second.sequence, request->first);
-        const int error = status ? drmFailureCode(status) : 0;
-        traceWsi("sequence_armed", request->first, request->second.sequence, 0, 0, status);
-        if (!status)
-            return VK_SUCCESS;
-        request->second.event->cancel();
-        s.vblanks.erase(request);
-        std::fprintf(stderr, "wmr-v3: headset display event queue failed on CRTC %u (errno %d)\n", s.crtc, error);
+    // Anchor on the CRTC's latest vblank timestamp at every request, so the
+    // shifted schedule never drifts from the hardware.
+    uint64_t sequence{}, timestamp{};
+    if (const int status = drmCrtcGetSequence(s.drm.value, s.crtc, &sequence, &timestamp)) {
+        const int error = drmFailureCode(status);
+        std::fprintf(stderr, "wmr-v3: headset vblank query failed on CRTC %u (errno %d)\n", s.crtc, error);
         if (error == ENODEV || error == ENOENT || error == EIO)
             s.fail();
         return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    const uint64_t first = timestamp + s.refreshNs - s.leadNs();
+    const auto now = monotonicNs();
+    const uint64_t deadline = now < first ? first : first + ((now - first) / s.refreshNs + 1) * s.refreshNs;
+    try {
+        const auto cookie = eventCookie();
+        s.vblanks.emplace(cookie, Impl::VblankRequest{std::move(event), deadline});
+        traceWsi("sequence_armed", cookie, deadline, now, s.leadNs());
     } catch (const std::bad_alloc &) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+    s.armTimer();
+    return VK_SUCCESS;
 }
 
 VkResult HeadsetPresenter::counter(uint64_t *value) const {
@@ -788,6 +849,9 @@ VkResult HeadsetPresenter::counter(uint64_t *value) const {
     uint64_t sequence{}, timestamp{};
     if (drmCrtcGetSequence(s.drm.value, s.crtc, &sequence, &timestamp))
         return VK_ERROR_SURFACE_LOST_KHR;
+    if (s.latchedNs > timestamp || monotonicNs() >= timestamp + s.refreshNs - s.leadNs())
+        ++sequence;  // The shifted vblank of the next refresh has already passed.
+    sequence = s.lastSequence = std::max(sequence, s.lastSequence);
     if (!s.haveBase) {
         s.baseSequence = sequence;
         s.haveBase = true;
@@ -797,6 +861,14 @@ VkResult HeadsetPresenter::counter(uint64_t *value) const {
     *value = sequence - s.baseSequence;
     traceWsi("counter", *value, sequence, timestamp, s.baseSequence);
     return VK_SUCCESS;
+}
+
+void HeadsetPresenter::copyTime(uint64_t ns) {
+    auto &s = *impl_;
+    const std::lock_guard lock(s.mutex);
+    // Follow a slower copy at once and relax by 1/128 per frame (about one
+    // second at 90 Hz), so a single spike does not hold the latch early.
+    s.copyPeakNs = std::max(ns, s.copyPeakNs - (s.copyPeakNs >> 7));
 }
 
 } // namespace v3

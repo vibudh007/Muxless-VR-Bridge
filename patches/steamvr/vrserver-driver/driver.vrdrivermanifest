@@ -1,0 +1,7 @@
+{
+	"alwaysActivate": true,
+	"name": "muxless_steamvr_patches",
+	"directory": "",
+	"resourceOnly": false,
+	"hmd_presence": []
+}

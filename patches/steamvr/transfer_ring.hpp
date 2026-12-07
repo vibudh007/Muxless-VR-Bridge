@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <algorithm>
 #include <optional>
@@ -87,10 +88,14 @@ public:
   std::lock_guard<std::mutex>g(lock);auto spill=spills.find(b);if(spill!=spills.end()){spill->second.command=c;return;}auto i=rings.find(b);if(i==rings.end())return;auto&r=i->second;
   if(r.disabled||!sameThread(r))return;
   auto&command=r.commands[c];if(command.ended||command.submitted){disable(r,"copy outside fresh recording");return;}
+  if(reusable.count(c)){disable(r,"upload recorded for resubmission");return;}
   if(end!=UINT64_MAX&&end>capacity){disable(r,"copy exceeds allocation");return;}r.lastEnd=end;
  }
  void ended(VkCommandBuffer c){std::lock_guard<std::mutex>g(lock);for(auto&entry:rings){auto i=entry.second.commands.find(c);if(i!=entry.second.commands.end())i->second.ended=true;}}
- void begin(VkCommandBuffer c){std::lock_guard<std::mutex>g(lock);recycle();discard(c);}
+ // A recording without ONE_TIME_SUBMIT may be submitted again after its fence,
+ // so its upload bytes could never be retired safely; such an upload disables
+ // the repair visibly instead.
+ void begin(VkCommandBuffer c,VkCommandBufferUsageFlags flags){std::lock_guard<std::mutex>g(lock);recycle();discard(c);if(!(flags&VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))reusable.insert(c);}
  // Called before downstream submit, never changes caller's fence or semaphore lists.
  bool touches(uint32_t count,const VkSubmitInfo*infos){std::lock_guard<std::mutex>g(lock);recycle();bool touched=false;for(auto&entry:rings){auto&r=entry.second;if(r.disabled)continue;for(uint32_t i=0;i<count;i++)for(uint32_t j=0;j<infos[i].commandBufferCount;j++){auto c=r.commands.find(infos[i].pCommandBuffers[j]);if(c!=r.commands.end()){if(!c->second.ended||c->second.submitted)disable(r,"upload resubmission or incomplete recording");else touched=true;}}}return touched;}
  void submitted(VkQueue q,uint32_t count,const VkSubmitInfo*infos,VkFence completion){
@@ -111,7 +116,7 @@ private:
  Driver driver;std::mutex lock;std::unordered_map<VkBuffer,Spill>spills;std::unordered_map<VkCommandBuffer,VkCommandPool>commandPools;uint64_t spillCount=0;
  static bool writeFields(uintptr_t address,const Fields&f){iovec a{const_cast<Fields*>(&f),sizeof(f)},b{reinterpret_cast<void*>(address),sizeof(f)};return process_vm_writev(getpid(),&a,1,&b,1,0)==ssize_t(sizeof(f));}
  void release(Spill&a){if(a.mapped)next<PFN_vkUnmapMemory>("vkUnmapMemory")(driver.device,a.memory);if(a.buffer)next<PFN_vkDestroyBuffer>("vkDestroyBuffer")(driver.device,a.buffer,nullptr);if(a.memory)next<PFN_vkFreeMemory>("vkFreeMemory")(driver.device,a.memory,nullptr);}
- void discard(VkCommandBuffer c){for(auto&entry:rings)entry.second.commands.erase(c);for(auto i=spills.begin();i!=spills.end();)if(i->second.command==c){release(i->second);i=spills.erase(i);}else ++i;}
+ void discard(VkCommandBuffer c){reusable.erase(c);for(auto&entry:rings)entry.second.commands.erase(c);for(auto i=spills.begin();i!=spills.end();)if(i->second.command==c){release(i->second);i=spills.erase(i);}else ++i;}
  void finishSpill(uintptr_t slot,const Fields&saved,VkBuffer buffer){
   std::lock_guard<std::mutex>g(lock);auto i=spills.find(buffer);
   // Restore before any subsequent native upload can observe the temporary tuple.
@@ -121,7 +126,7 @@ private:
   if(!a.coherent){VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};range.memory=a.memory;range.size=VK_WHOLE_SIZE;if(next<PFN_vkFlushMappedMemoryRanges>("vkFlushMappedMemoryRanges")(driver.device,1,&range)!=VK_SUCCESS)std::fprintf(stderr,"STEAMVR_RING spill flush failed\n");}
   if(!a.command){release(a);spills.erase(i);}
  }
- std::unordered_map<VkBuffer,Buffer>buffers;std::unordered_map<VkBuffer,Ring>rings;std::vector<Completion>completions;uint64_t submittedSerial=0,completedSerial=0;VkQueue queue=VK_NULL_HANDLE;
+ std::unordered_map<VkBuffer,Buffer>buffers;std::unordered_map<VkBuffer,Ring>rings;std::unordered_set<VkCommandBuffer>reusable;std::vector<Completion>completions;uint64_t submittedSerial=0,completedSerial=0;VkQueue queue=VK_NULL_HANDLE;
  static pid_t tid(){return static_cast<pid_t>(syscall(SYS_gettid));}
  static void disable(Ring&r,const char*why){if(!r.disabled)std::fprintf(stderr,"STEAMVR_RING inactive reason=%s\n",why);r.disabled=true;}
  static bool sameThread(Ring&r){if(r.owner&&r.owner!=tid()){disable(r,"upload author changed");return false;}return true;}

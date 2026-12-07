@@ -1,6 +1,6 @@
 # SteamVR runtime patchset
 
-This library is packaged with Muxless VR Bridge and runs independently of the display transport. Selected repairs are available in the SteamVR compositor across versions. Each repair checks the Vulkan objects or executable regions it uses.
+This library is packaged with Muxless VR Bridge and runs independently of the display transport. Selected repairs are available in the SteamVR compositor and in Steam's web helper across versions. Each repair checks the Vulkan objects or executable regions it uses.
 
 ## 001 — Descriptor cache ownership
 
@@ -18,11 +18,23 @@ This library is packaged with Muxless VR Bridge and runs independently of the di
 
 The compositor can fault during native cleanup when a released shared resource still has an owning entry. This repair checks for a unique match of the release and caller instructions, verifies their call relationship, and guards the virtual dispatch. SteamVR still performs the rest of the entry cleanup.
 
+## 010 — Camera status reply
+
+When Room View, recentering or Room Setup asks whether the headset camera is streaming, `vrserver` passes two uninitialized stack slots to the driver and copies them into its reply even when the driver reports no stream and leaves them unwritten. A stale `paused` byte that is not 0 or 1 overflows the reply's protobuf Boolean, and `vrserver` aborts with `CHECK failed: !coded_out.HadError()`. `camera_status.hpp` rewrites that one handler in memory: it clears the slots before the driver call and publishes only a canonical Boolean. The driver result, elapsed time and reply layout are unchanged.
+
+`vrserver` never loads Vulkan layers, so this repair is delivered by `vrserver_driver.cpp`, an inert SteamVR driver that the installer registers in `openvrpaths.vrpath`. It adds no devices and acts only when SteamVR was started through the bridge launcher. It requires a unique exact match of the stock handler and bypasses itself when SteamVR changes or fixes it. No SteamVR file is edited.
+
+## 011 — VR overlay texture release
+
+Steam's web helper (`clienthandler_vr.cpp`) frees a view's VR overlay texture record in two teardown loops, before re-creating it, and in `ReleaseVROverlayTexture`. None of these clear the view's pointer to the record. After a game exits in VR, the next release frees the record again (glibc `double free or corruption`), or the next upload reads it (SIGSEGV). Steam then restarts the web helper. All eight saved cores from runs 2–4 match this, including two from processes without the bridge's environment.
+
+SteamVR's client library creates a Vulkan instance inside the web helper, so the implicit patch layer loads there when Steam was started with `wmr-gpu-bridge --steam`. On that instance, `overlay_texture_release.hpp` requires a unique match of the free's prologue and exactly four `mov rsi,[reg+0x580]` loads that branch into it. It replaces each load with a call to a nearby stub that loads the pointer and clears it in one exchange. The native code already skips a null record and creates a new texture for one. If any count or call target differs, the repair stays inactive and logs `STEAMWEBHELPER_OVERLAY_TEXTURE operation not recognized`.
+
 ## Controls
 
-`--toggle-patches [help | all | 1 | 2 | 3 | 4]` on the AppImage or installed launcher changes installation-owned settings. Both `-toggle-patches` and `SVR-001`-style IDs are accepted. IDs `1`, `2`, `3`, and `4` select SVR-001, SVR-002, SVR-006, and SVR-009 respectively; the older IDs remain accepted. Restart SteamVR to apply them. Diagnostics are not enabled by these switches.
+`--toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6]` on the AppImage or installed launcher changes installation-owned settings. Both `-toggle-patches` and `SVR-001`-style IDs are accepted. IDs `1` to `6` select SVR-001, SVR-002, SVR-006, SVR-009, SVR-010 and SVR-011 respectively; the older IDs remain accepted. Restart SteamVR to apply them, and Steam as well for SVR-011. Diagnostics are not enabled by these switches.
 
-Settings live under `PREFIX/lib/wmr-gpu-bridge/patches/`, within the frozen removal protocol’s ownership scope. The launcher passes that directory through `MUXLESS_STEAMVR_PATCH_CONFIG`. Settings are checksummed in the install receipt and changed with a write-ahead ownership record; upgrades preserve them. The original development XDG location is a fallback only when that environment variable is absent.
+Settings live under `PREFIX/lib/wmr-gpu-bridge/patches/`, within the frozen removal protocol’s ownership scope. The launcher passes that directory through `MUXLESS_STEAMVR_PATCH_CONFIG`. Settings are checksummed in the install receipt and changed with a write-ahead ownership record; upgrades preserve them, and a newly added repair starts selected. The original development XDG location is a fallback only when that environment variable is absent.
 
 ## 003A — Room Setup exit
 
@@ -30,7 +42,7 @@ After Room Setup saves calibration, the verified Unity assembly's `Util.Quit` ki
 
 With Room Setup and SteamVR closed, run either the AppImage or the installed `wmr-gpu-bridge` with `--room-setup-fix apply`. The manager finds the SteamVR installation and validates the quit method and the IL token and string tables before writing. Use `--room-setup-fix status` to check it and `--room-setup-fix restore` to restore the exact stock bytes. Steam can restore the original assembly during updates or file verification.
 
-`--toggle-patches` controls the four Vulkan repairs. To remove the Room Setup repair when uninstalling the bridge, run `--room-setup-fix restore` first.
+`--toggle-patches` controls the six runtime repairs. To remove the Room Setup repair when uninstalling the bridge, run `--room-setup-fix restore` first.
 
 ## PipeWire audio metadata
 

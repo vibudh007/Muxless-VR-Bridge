@@ -332,16 +332,21 @@ VKAPI_ATTR VkResult VKAPI_CALL getDrmDisplay(VkPhysicalDevice gpu, int fd, uint3
         queues(gpu, &count, entry->queues.data());
         entry->queues.resize(count);
         const std::lock_guard lock(displayMutex);
-        for (const auto &other : displays) {
-            if (other->instance == entry->instance && other->gpu == gpu && other->device == entry->device &&
-                other->connector == connector && other->modes.size() == entry->modes.size() &&
-                std::equal(other->modes.begin(), other->modes.end(), entry->modes.begin(),
-                           [](const HeadsetMode &a, const HeadsetMode &b) {
-                               return sameHeadsetTiming(a.timing, b.timing);
-                           })) {
-                *out = reinterpret_cast<VkDisplayKHR>(other.get());
-                return VK_SUCCESS;
-            }
+        // Reuse the connector's token while it is leased or its modes are
+        // unchanged. A changed idle mode list gets a new token; older tokens stay
+        // valid because the compositor may still hold them.
+        const auto other = std::find_if(displays.begin(), displays.end(), [&](const auto &item) {
+            return item->instance == entry->instance && item->gpu == gpu &&
+                   item->device == entry->device && item->connector == connector &&
+                   (item->lease >= 0 ||
+                    std::equal(item->modes.begin(), item->modes.end(), entry->modes.begin(), entry->modes.end(),
+                               [](const HeadsetMode &a, const HeadsetMode &b) {
+                                   return sameHeadsetTiming(a.timing, b.timing);
+                               }));
+        });
+        if (other != displays.end()) {
+            *out = reinterpret_cast<VkDisplayKHR>(other->get());
+            return VK_SUCCESS;
         }
         displays.push_back(entry);
         *out = reinterpret_cast<VkDisplayKHR>(entry.get());
@@ -1001,17 +1006,6 @@ bool virtualSurface(VkSurfaceKHR id) {
     return findSurface(id) != surfaces.end();
 }
 
-VkDisplayKHR headsetDisplayForSurface(VkSurfaceKHR id) {
-    const std::lock_guard lock(displayMutex);
-    const auto it = findSurface(id);
-    if (it == surfaces.end())
-        return VK_NULL_HANDLE;
-    const auto &entry = **it;
-    if (entry.display->lease < 0 || entry.generation != entry.display->generation)
-        return VK_NULL_HANDLE;
-    return reinterpret_cast<VkDisplayKHR>(entry.display.get());
-}
-
 void releaseVirtualDisplays(VkInstance instance) {
     const std::lock_guard lock(displayMutex);
     surfaces.erase(std::remove_if(surfaces.begin(), surfaces.end(), [&](const auto &entry) {
@@ -1055,7 +1049,8 @@ HeadsetLease copyHeadsetLease(VkPhysicalDevice physical, VkSurfaceKHR id) {
                      "(errno %d)\n", entry.connector, errno);
         return {-1, entry.connector};
     }
-    return {fd, entry.connector, surface.mode.parameters, surface.mode.timing, entry.device};
+    return {fd, entry.connector, surface.mode.parameters, surface.mode.timing, entry.device,
+            reinterpret_cast<VkDisplayKHR>(surface.display.get())};
 }
 
 bool virtualRefreshClock() {

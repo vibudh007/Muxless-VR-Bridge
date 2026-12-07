@@ -4,7 +4,9 @@ Run SteamVR on a laptop’s discrete GPU when the headset’s display connector 
 
 SteamVR composes the headset image on the discrete GPU. The bridge uses a Vulkan GPU copy to place the full uncompressed frame in a DMA-BUF and queues it to the display-owning GPU through the runtime’s DRM lease. A Linux sync-file fence orders scanout after the copy. The bridge uses the headset’s advertised display mode and real KMS timing.
 
-The headset path requires a render device with Vulkan DMA-BUF and sync-file support and a display plane that can import a compatible linear framebuffer. On Wayland the compositor must grant the runtime a DRM lease for the headset connector. SteamVR is the supported runtime. The independent SteamVR patches are available as an opt-in.
+The headset path requires a render device with Vulkan DMA-BUF and sync-file support and a display plane that can import a compatible linear framebuffer. On Wayland the compositor must grant the runtime a DRM lease for the headset connector. SteamVR is the supported runtime. The independent SteamVR patches are enabled by default and can be switched off individually.
+
+The display copy runs as a high-priority GPU queue when the driver allows it. The virtual display signals its vblank events early by the measured copy time, so the copy fits before the headset's real vblank. The bridge's event thread asks for real-time scheduling, or a raised nice level when that is refused. None of these changes need configuration. Each falls back to default behaviour when the system refuses it. When it raises the queue priority, the bridge also requests one idle default-priority queue in a queue family SteamVR does not use. RADV (Mesa 26.3.1) creates a GPU context only for the priorities an application requests, and its cross-GPU present path then submits through a missing default-priority context, so SteamVR fails with error 303. The idle queue avoids this. If no such family exists, the bridge leaves all priorities unchanged. When the launcher wraps a command (SteamVR, through its launch option), it sets `WINEDEBUG=-all` unless you set it, so Wine-hosted headset drivers such as Oasis stop flooding the SteamVR log.
 
 Notice: This software was developed with the help of LLMs.
 
@@ -17,7 +19,7 @@ chmod +x Muxless-VR-Bridge-0.3-x86_64.AppImage
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --install
 ```
 
-Installation checks dependencies, installs the bridge for your user, and configures SteamVR’s launch option in existing Steam profiles. If SteamVR has yet to appear in a Steam profile, the installer prints the launch option to put in **SteamVR → Properties → Launch Options**.
+Installation checks dependencies, installs the bridge for your user, and configures SteamVR’s launch option in existing Steam profiles. If SteamVR has yet to appear in a Steam profile, the installer prints the launch option to put in **SteamVR → Properties → Launch Options**. If the GPU advertises a VR power profile, the installer asks once for administrator approval to authorize the [profile helper](runtime/README.md).
 
 Start Steam on the discrete GPU:
 
@@ -37,7 +39,7 @@ The `wmr-gpu-bridge` filename and installation receipt paths remain stable for c
 
 ## SteamVR patches
 
-The AppImage bundles four optional repairs in a separate SteamVR patch layer. Fresh installations start with all four disabled. Updates preserve existing selections.
+The AppImage bundles six repairs. A separate patch layer carries four for the SteamVR compositor and one for Steam's web helper. An inert SteamVR driver loaded by `vrserver` carries the sixth. New repairs start enabled. Updates preserve existing selections.
 
 ### 1 — Descriptor cache ownership
 
@@ -61,6 +63,18 @@ The AppImage bundles four optional repairs in a separate SteamVR patch layer. Fr
 
 Guards the recognized compositor cleanup routine against dispatch through a stale shared-resource pointer. The repair addresses the compositor crash observed when entering Swordsman VR.
 
+### 5 — Camera status reply
+
+**Problem:** Recentering, Room View and Room Setup ask `vrserver` whether the headset camera is streaming. On a headset with no active camera, the stock handler can abort `vrserver`.
+
+**Repair:** An inert driver patches that handler when its instructions match exactly, so the query returns "not streaming". It adds no devices and edits no SteamVR file. See [patch applicability](patches/steamvr/README.md#010--camera-status-reply).
+
+### 6 — VR overlay texture release
+
+**Problem:** After a game exits in VR, Steam's web helper frees each VR overlay texture but keeps a pointer to it. It then frees or uploads through that pointer again and crashes with `double free or corruption`. Steam restarts its window, and the old SteamVR dashboard shows meanwhile.
+
+**Repair:** Steam's web helper loads the patch layer through SteamVR's client library. When the four affected instructions match exactly, the patch clears the pointer as each texture is freed. Steam then creates a new texture when it needs one. It needs Steam started with `wmr-gpu-bridge --steam`. See [patch applicability](patches/steamvr/README.md#011--vr-overlay-texture-release).
+
 ### Supported builds and safeguards
 
 The Vulkan repairs activate in the SteamVR compositor according to your selections. Descriptor repair follows Vulkan pool operations. Shader and staging repairs check the specific shader, allocator or uploader they are about to use. The standalone executable repairs verify their target instructions and metadata before writing. Oasis discovery checks for the installed driver and requires no version.
@@ -69,7 +83,7 @@ See [patch applicability](patches/steamvr/README.md) for details.
 
 ### How to use the patches
 
-Fresh installations start with repairs unselected. Your selections are preserved across upgrades; a selected repair intervenes when it recognizes the affected operation. Disabling a required repair can reintroduce crashes.
+Fresh installations start with every repair selected. Your selections are preserved across upgrades; a selected repair intervenes when it recognizes the affected operation. Disabling a required repair can reintroduce crashes.
 
 Show each patch's purpose, ID and current selection:
 
@@ -83,13 +97,13 @@ Toggle one patch using its number. For example, toggle descriptor cache ownershi
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches 1
 ```
 
-Use `2` for shader/layout compatibility, `3` for upload staging retirement, or `4` for shared resource release. To toggle the entire set:
+Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` for shared resource release, `5` for camera status reply, or `6` for VR overlay texture release. To toggle the entire set:
 
 ```sh
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches all
 ```
 
-`all` disables every patch if all are selected; otherwise it enables every patch. **Restart SteamVR after changing a selection.** These switches do not restart it automatically. No argument displays the same help as `help`; the installed `~/.local/bin/wmr-gpu-bridge` launcher accepts these options too. Older `SVR-001`-style IDs and the single-dash `-toggle-patches` spelling remain supported.
+`all` disables every patch if all are selected; otherwise it enables every patch. **Restart SteamVR after changing a selection** (restart Steam as well for `6`). These switches do not restart it automatically. No argument displays the same help as `help`; the installed `~/.local/bin/wmr-gpu-bridge` launcher accepts these options too. Older `SVR-001`-style IDs and the single-dash `-toggle-patches` spelling remain supported.
 
 The separate [Room Setup exit repair](patches/steamvr/README.md#003a--room-setup-exit) is available as `--room-setup-fix apply`. Close SteamVR before applying or restoring it.
 

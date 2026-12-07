@@ -10,7 +10,6 @@ namespace v3 {
 PFN_vkVoidFunction virtualDisplayHook(const char *name);
 bool virtualDisplay(VkDisplayKHR display);
 bool virtualSurface(VkSurfaceKHR surface);
-VkDisplayKHR headsetDisplayForSurface(VkSurfaceKHR surface);
 bool virtualRefreshClock();
 #ifdef MUXLESS_DESKTOP_FIXTURE
 bool headsetOutput();
@@ -24,9 +23,10 @@ struct HeadsetLease {
     VkDisplayModeParametersKHR mode;
     drmModeModeInfo timing;
     dev_t device;
+    VkDisplayKHR display; // Read under the same lock as fd, so a release cannot split them.
     HeadsetLease(int fd, uint32_t connector, VkDisplayModeParametersKHR mode = {},
-                 drmModeModeInfo timing = {}, dev_t device = {})
-        : fd(fd), connector(connector), mode(mode), timing(timing), device(device) {}
+                 drmModeModeInfo timing = {}, dev_t device = {}, VkDisplayKHR display = VK_NULL_HANDLE)
+        : fd(fd), connector(connector), mode(mode), timing(timing), device(device), display(display) {}
     ~HeadsetLease();
     HeadsetLease(const HeadsetLease &) = delete;
     HeadsetLease &operator=(const HeadsetLease &) = delete;

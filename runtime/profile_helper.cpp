@@ -9,6 +9,10 @@
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434 // Same number on every architecture; older headers lack it.
+#endif
 #include <linux/magic.h>
 #include <poll.h>
 #include <grp.h>
@@ -62,12 +66,23 @@ int main(int argc,char**argv){
     try{
         signal(SIGPIPE,SIG_IGN);
         if(argc==2&&!strcmp(argv[1],"--authorize"))return authorize();
-        if(argc!=2||strcmp(argv[1],"--lease"))throw std::runtime_error("Expected --lease");
+        // --lease: the caller's socket on stdin is the first client.
+        // --serve: started by the host launcher before Steam, whose sandbox
+        // ignores setuid; serves compositor leases until the launcher's
+        // process (Steam after exec) exits.
+        const bool serve=argc==2&&!strcmp(argv[1],"--serve");
+        if(argc!=2||(!serve&&strcmp(argv[1],"--lease")))throw std::runtime_error("Expected --lease or --serve");
         uid_t uid=getuid();gid_t gid=getgid();
-        ucred peer{};socklen_t size=sizeof(peer);int type=0;socklen_t typeSize=sizeof(type);
-        if(getsockopt(0,SOL_SOCKET,SO_TYPE,&type,&typeSize)||type!=SOCK_SEQPACKET||
-           getsockopt(0,SOL_SOCKET,SO_PEERCRED,&peer,&size)||peer.uid!=uid)
-            throw std::runtime_error("Expected a same-user lease socket");
+        if(serve){ // Replies go to the lease socket on stdin; a service has none.
+            const int none=open("/dev/null",O_RDONLY|O_CLOEXEC);
+            if(none<0||dup2(none,STDIN_FILENO)<0)throw std::runtime_error("Cannot detach standard input");
+            if(none!=STDIN_FILENO)close(none);
+        }else{
+            ucred peer{};socklen_t size=sizeof(peer);int type=0;socklen_t typeSize=sizeof(type);
+            if(getsockopt(0,SOL_SOCKET,SO_TYPE,&type,&typeSize)||type!=SOCK_SEQPACKET||
+               getsockopt(0,SOL_SOCKET,SO_PEERCRED,&peer,&size)||peer.uid!=uid)
+                throw std::runtime_error("Expected a same-user lease socket");
+        }
         struct stat render{};
         if(fstat(3,&render)||!S_ISCHR(render.st_mode))throw std::runtime_error("Expected render-device fd 3");
         auto sys=fs::path("/sys/dev/char")/(std::to_string(major(render.st_rdev))+":"+std::to_string(minor(render.st_rdev)));
@@ -92,8 +107,10 @@ int main(int argc,char**argv){
         if(profiles.vr<0||profiles.currentName=="CUSTOM"){reply('N');return 0;}
         if(profiles.current<0)throw std::runtime_error("Driver did not identify its active profile");
         restore=profiles.current;vr=profiles.vr;
+        Fd launcher(serve?int(syscall(SYS_pidfd_open,getppid(),0)):-1);
+        if(serve&&launcher.value<0)throw std::runtime_error("Cannot watch the launching session");
         // A detached, unprivileged lease service permits multiple devices/processes
-        // to share this GPU policy. Closing the last socket restores the profile.
+        // to share this GPU policy. VR stays selected while any lease is open.
         const auto service=fork();
         if(service<0)throw std::runtime_error("Cannot start VR profile lease service");
         if(service>0)return 0;
@@ -103,16 +120,34 @@ int main(int argc,char**argv){
         if(listener.value<0||bind(listener.value,reinterpret_cast<sockaddr*>(&address.value),address.size)||listen(listener.value,16))
             throw std::runtime_error("Cannot establish GPU profile lease endpoint");
         signal(SIGTERM,stop);signal(SIGINT,stop);
-        owns=true;select(control.value,vr);
-        std::vector<int> clients{STDIN_FILENO};
-        if(send(0,"A",1,MSG_NOSIGNAL)!=1)stopping=1;
-        std::fprintf(stderr,"Muxless VR profile: selected driver VR profile %d; previous=%d\n",vr,restore);
-        while(!stopping&&!clients.empty()){
-            std::vector<pollfd> sockets{{listener.value,POLLIN,0}};
+        std::vector<int> clients;
+        if(!serve){
+            clients.push_back(STDIN_FILENO);
+            if(send(0,"A",1,MSG_NOSIGNAL)!=1)stopping=1;
+        }
+        while(!stopping&&(serve||!clients.empty())){
+            const auto observed=vrProfile::parse(readControl(control.value));
+            if(observed.currentName=="CUSTOM"){
+                if(owns)std::fputs("Muxless VR profile: preserving external custom profile\n",stderr);
+                owns=false;if(!serve)return 0;
+            }else if(observed.current<0){
+                throw std::runtime_error("Driver profile state became unavailable");
+            }else if(!clients.empty()&&observed.current!=vr){
+                // Engage, or renew after another tuning service reapplied a default.
+                restore=observed.current;select(control.value,vr);
+                std::fprintf(stderr,"Muxless VR profile: selected driver VR profile %d; previous=%d\n",vr,restore);
+                owns=true;
+            }else if(clients.empty()&&owns){
+                if(observed.current==vr)select(control.value,restore);
+                std::fprintf(stderr,"Muxless VR profile: restored profile %d\n",restore);
+                owns=false;
+            }
+            std::vector<pollfd> sockets{{listener.value,POLLIN,0},{launcher.value,POLLIN,0}};
             for(int fd:clients)sockets.push_back({fd,POLLIN|POLLHUP,0});
             int result=poll(sockets.data(),sockets.size(),1000);
             if(result<0){if(errno==EINTR)continue;break;}
-            for(size_t i=clients.size();i>0;--i)if(sockets[i].revents){
+            if(sockets[1].revents)break;
+            for(size_t i=clients.size();i>0;--i)if(sockets[i+1].revents){
                 close(clients[i-1]);clients.erase(clients.begin()+i-1);
             }
             if(sockets[0].revents&POLLIN){
@@ -124,18 +159,11 @@ int main(int argc,char**argv){
                     else close(fd);
                 }
             }
-            const auto observed=vrProfile::parse(readControl(control.value));
-            const auto active=observed.current;
-            if(observed.currentName=="CUSTOM"){owns=false;std::fputs("Muxless VR profile: preserving external custom profile\n",stderr);return 0;}
-            if(active<0)throw std::runtime_error("Driver profile state became unavailable");
-            if(active!=vr&&!clients.empty()){
-                restore=active;select(control.value,vr);
-                std::fprintf(stderr,"Muxless VR profile: renewed VR after external profile change\n");
-            }
         }
-        if(vrProfile::parse(readControl(control.value)).current==vr)select(control.value,restore);
-        owns=false;
-        std::fprintf(stderr,"Muxless VR profile: restored profile %d\n",restore);return 0;
+        if(owns&&vrProfile::parse(readControl(control.value)).current==vr){
+            select(control.value,restore);std::fprintf(stderr,"Muxless VR profile: restored profile %d\n",restore);
+        }
+        return 0;
     }catch(const std::exception&e){
         if(owns&&control.value>=0){try{if(vrProfile::parse(readControl(control.value)).current==vr)select(control.value,restore);}catch(...){std::fprintf(stderr,"Muxless VR profile: restoration failed\n");}}
         reply('E');std::fprintf(stderr,"Muxless VR profile: %s\n",e.what());return 1;
