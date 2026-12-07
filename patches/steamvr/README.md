@@ -14,9 +14,13 @@ This library is packaged with Muxless VR Bridge and runs independently of the di
 
 `transfer_ring.hpp` tracks the identified upload reservation and the submissions using it, retaining synchronization until GPU completion before retiring a reservation. It prevents cumulative staging exhaustion. The native overflow hook additionally requires a unique uploader instruction signature and a validated staging ring. If the signature is absent, the repair still observes and retires confirmed staging work.
 
+## 009 — Shared resource release
+
+The compositor can fault during native cleanup when a released shared resource still has an owning entry. This repair checks for a unique match of the release and caller instructions, verifies their call relationship, and guards the virtual dispatch. SteamVR still performs the rest of the entry cleanup.
+
 ## Controls
 
-`--toggle-patches [help | all | 1 | 2 | 3]` on the AppImage or installed launcher changes installation-owned settings. Both `-toggle-patches` and `SVR-001`-style IDs are accepted. IDs `1`, `2`, and `3` select SVR-001, SVR-002, and SVR-006 respectively; the older IDs remain accepted. Restart SteamVR to apply them. Diagnostics are not enabled by these switches.
+`--toggle-patches [help | all | 1 | 2 | 3 | 4]` on the AppImage or installed launcher changes installation-owned settings. Both `-toggle-patches` and `SVR-001`-style IDs are accepted. IDs `1`, `2`, `3`, and `4` select SVR-001, SVR-002, SVR-006, and SVR-009 respectively; the older IDs remain accepted. Restart SteamVR to apply them. Diagnostics are not enabled by these switches.
 
 Settings live under `PREFIX/lib/wmr-gpu-bridge/patches/`, within the frozen removal protocol’s ownership scope. The launcher passes that directory through `MUXLESS_STEAMVR_PATCH_CONFIG`. Settings are checksummed in the install receipt and changed with a write-ahead ownership record; upgrades preserve them. The original development XDG location is a fallback only when that environment variable is absent.
 
@@ -26,7 +30,7 @@ After Room Setup saves calibration, the verified Unity assembly's `Util.Quit` ki
 
 With Room Setup and SteamVR closed, run either the AppImage or the installed `wmr-gpu-bridge` with `--room-setup-fix apply`. The manager finds the SteamVR installation and validates the quit method and the IL token and string tables before writing. Use `--room-setup-fix status` to check it and `--room-setup-fix restore` to restore the exact stock bytes. Steam can restore the original assembly during updates or file verification.
 
-`--toggle-patches` controls the three Vulkan repairs. To remove the Room Setup repair when uninstalling the bridge, run `--room-setup-fix restore` first.
+`--toggle-patches` controls the four Vulkan repairs. To remove the Room Setup repair when uninstalling the bridge, run `--room-setup-fix restore` first.
 
 ## PipeWire audio metadata
 

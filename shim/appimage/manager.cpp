@@ -399,14 +399,15 @@ struct Patch {const char*id;const char*name;const char*file;const char*purpose;}
 static const Patch patches[]={
  {"001","Descriptor cache ownership","descriptor-arena.enabled","Prevents descriptor-pool exhaustion; owns, frees and reclaims backing allocations."},
  {"002","Shader/layout compatibility","shader-compat.enabled","Repairs the recognized incompatible SteamVR shader and layout when present."},
- {"006","Upload staging retirement","transfer-ring.enabled","Retires completed uploads safely, preventing staging-buffer exhaustion and related compositor crashes."}
+ {"006","Upload staging retirement","transfer-ring.enabled","Retires completed uploads safely, preventing staging-buffer exhaustion and related compositor crashes."},
+ {"009","Shared resource release","shared-resource-release.enabled","Guards recognized SteamVR shared-resource cleanup against stale virtual dispatch."}
 };
 static fs::path patchDirectory(){return prefix()/"lib/wmr-gpu-bridge/patches";}
 static bool patchOn(const Patch&p){auto text=read(patchDirectory()/p.file);return text=="1\n"||text=="1";}
 static void patchHelp(){
  const char*rule="------------------------------------------------------------------------";
  std::cout<<rule<<"\nSteamVR patches (independent of the display bridge)\n"<<rule<<"\n\n"
-          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3]\n\n"
+          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4]\n\n"
           <<"Restart SteamVR to apply changes.\n\n";
  for(size_t i=0;i<sizeof(patches)/sizeof(patches[0]);++i){
   const auto&p=patches[i];
@@ -418,7 +419,7 @@ static void patchHelp(){
 }
 static json togglePatches(std::string target){
  if(target.rfind("SVR-",0)==0)target.erase(0,4);
- if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";
+ if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";
  if(target!="all"&&std::none_of(std::begin(patches),std::end(patches),[&](const Patch&p){return target==p.id;}))throw std::runtime_error("Unknown patch ID; use --toggle-patches help");
  ManagerLock lock;auto receiptFile=state()/"install-receipt.json";auto receipt=readJson(receiptFile);
  if(!receipt.contains("files"))throw std::runtime_error("Install the AppImage before changing patches");
@@ -438,6 +439,26 @@ static json togglePatches(std::string target){
  }
  return {{"patches",changes},{"restart_required",true},{"note","Changes take effect on the next SteamVR launch; patch-specific compatibility checks remain enforced."}};
 }
+static json applySteamVRTuning(){
+ ManagerLock lock;
+ if(!processes("steam").empty()||!processes("vrserver").empty()||
+    !processes("vrcompositor").empty()||!processes("vrmonitor").empty())
+  throw std::runtime_error("Fully quit Steam and SteamVR before changing SteamVR settings");
+ const auto roots=discover().steamRoots;
+ if(roots.size()!=1)throw std::runtime_error("Expected one native Steam installation");
+ const auto path=*roots.begin()/"config/steamvr.vrsettings";
+ auto settings=fs::exists(path)?json::parse(read(path)):json::object();
+ if(!settings.is_object()||(settings.contains("steamvr")&&!settings["steamvr"].is_object()))
+  throw std::runtime_error("Invalid steamvr.vrsettings structure");
+ const auto before=settings;
+ auto& steamvr=settings["steamvr"];
+ steamvr["forceDisableLinuxVulkanAsync"]=true;
+ steamvr["inHMDRoomSetupDebug"]=true;
+ if(settings!=before)write(path,settings.dump(3)+"\n");
+ return {{"path",path.string()},{"changed",settings!=before},
+         {"forceDisableLinuxVulkanAsync",true},{"inHMDRoomSetupDebug",true}};
+}
+
 static json install(){verifyPayload();ManagerLock lock;auto preflight=doctor();for(const auto&c:preflight["checks"])if(c["level"]=="error")throw std::runtime_error("Preflight: "+c["name"].get<std::string>()+": "+c["detail"].get<std::string>()+"; run --doctor for the full report");if(!processes("vrcompositor").empty()||!processes("vrserver").empty())throw std::runtime_error("Close SteamVR before installing/upgrading");
  legacyShaderFiles();
  auto root=appDir(),libdir=libraryDirectory();json receipt=readJson(state()/"install-receipt.json");if(!receipt.contains("files"))receipt["files"]=json::array();std::map<std::string,json>files;for(auto&f:receipt["files"])files[f["path"].get<std::string>()]=f;
@@ -603,12 +624,13 @@ int main(int argc,char**argv){try{
   }
  }
  if(operation=="--version"){std::cout<<MUXLESS_VR_BRIDGE_VERSION<<"\n";return 0;}
- if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3]\n          --room-setup-fix [status | apply | restore]\n          --pipewire-audio-fix [status | apply | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
+ if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4]\n          --steamvr-tuning\n          --room-setup-fix [status | apply | restore]\n          --pipewire-audio-fix [status | apply | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
  if(operation=="--toggle-patches"){
   if(target=="help"){patchHelp();return 0;}print(togglePatches(target),machine);return 0;
  }
  if(operation==roomSetupRepair.command){print(repairSteamVRFile(roomSetupRepair,target),machine);return 0;}
  if(operation==pipewireAudioRepair.command){print(repairSteamVRFile(pipewireAudioRepair,target),machine);return 0;}
+ if(operation=="--steamvr-tuning"){print(applySteamVRTuning(),machine);return 0;}
  if(operation=="--doctor"){auto r=doctor();print(r,machine);return std::any_of(r["checks"].begin(),r["checks"].end(),[](const json&c){return c["level"]=="error";})?1:0;}
  if(operation=="--install"){auto r=install();r["verification"]=verify();print(r,machine);return std::any_of(r["verification"]["checks"].begin(),r["verification"]["checks"].end(),[](const json&c){return c["level"]=="error";})?1:0;}
  if(operation=="--verify"){auto r=verify();print(r,machine);if(std::any_of(r["checks"].begin(),r["checks"].end(),[](const json&c){return c["level"]=="error";}))return 1;return requireRuntime&&r["runtime"].value("state","")!="loaded"?2:0;}

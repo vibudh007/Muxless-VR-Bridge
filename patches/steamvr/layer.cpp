@@ -17,6 +17,7 @@
 #include "descriptor_arena.hpp"
 #include "transfer_ring.hpp"
 #include "native_upload.hpp"
+#include "shared_resource_release.hpp"
 namespace {
 struct Instance {VkInstance handle;PFN_vkGetInstanceProcAddr gipa;};
 struct Device {PFN_vkGetDeviceProcAddr gdpa;PFN_vkCreateDescriptorPool createPool;PFN_vkDestroyDevice destroy;std::shared_ptr<DescriptorArena> arena{};std::shared_ptr<TransferRing> ring{};};
@@ -247,6 +248,8 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCre
    d.ring=std::make_shared<TransferRing>(TransferRing::Driver{*out,gdpa,memory});
    if(!nativeUpload::install())std::fprintf(stderr,"STEAMVR_RING uploader signature not recognized; retirement only\n");
   }
+  if(patchSelected("shared-resource-release.enabled")&&!sharedResourceRelease::install())
+   std::fprintf(stderr,"STEAMVR_SHARED_RESOURCE compositor operation not recognized; repair inactive\n");
   const bool shader=inCompositor()&&ShaderAdapter::enabled();
   if(inCompositor())
    std::fprintf(stderr,"STEAMVR_PATCHES descriptors=%d transfer_ring=%d shader=%d native_upload=%d\n",

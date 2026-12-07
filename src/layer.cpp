@@ -887,6 +887,9 @@ VkResult acquireFromRing(FrameRing &ring, uint64_t timeout, VkSemaphore sem, VkF
 
 ENTRY VkResult VKAPI_CALL acquire(VkDevice device, VkSwapchainKHR handle, uint64_t timeout,
                                   VkSemaphore sem, VkFence fence, uint32_t *index) {
+    // SteamVR can try to acquire after a failed headset swapchain recreation.
+    if (!handle)
+        return VK_ERROR_OUT_OF_DATE_KHR;
     if (const auto ring = find(rings, handle))
         return acquireFromRing(*ring, timeout, sem, fence, index);
     const auto d = deviceFor(device);
@@ -895,6 +898,8 @@ ENTRY VkResult VKAPI_CALL acquire(VkDevice device, VkSwapchainKHR handle, uint64
 
 ENTRY VkResult VKAPI_CALL acquire2(VkDevice device, const VkAcquireNextImageInfoKHR *info,
                                    uint32_t *index) {
+    if (!info->swapchain)
+        return VK_ERROR_OUT_OF_DATE_KHR;
     if (const auto ring = find(rings, info->swapchain)) {
         if (info->deviceMask != 1 || info->pNext) {
             std::fprintf(stderr, "wmr-v3: AcquireNextImage2: unsupported device mask %#x or extension chain\n",

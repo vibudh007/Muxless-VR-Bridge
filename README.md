@@ -37,7 +37,7 @@ The `wmr-gpu-bridge` filename and installation receipt paths remain stable for c
 
 ## SteamVR patches
 
-The AppImage bundles three optional repairs in a separate SteamVR patch layer. Fresh installations start with all three disabled. Updates preserve existing selections.
+The AppImage bundles four optional repairs in a separate SteamVR patch layer. Fresh installations start with all four disabled. Updates preserve existing selections.
 
 ### 1 — Descriptor cache ownership
 
@@ -57,6 +57,10 @@ The AppImage bundles three optional repairs in a separate SteamVR patch layer. F
 
 **Repair:** The patch tracks the identified staging allocation, the commands using it and their GPU-completion fences. It permits reuse only after the tracked work has completed and the allocator identity and reservation boundaries still match. It polls completion rather than idling the entire GPU, and disables its intervention if its safety checks fail.
 
+### 4 — Shared resource release
+
+Guards the recognized compositor cleanup routine against dispatch through a stale shared-resource pointer. The repair addresses the compositor crash observed when entering Swordsman VR.
+
 ### Supported builds and safeguards
 
 The Vulkan repairs activate in the SteamVR compositor according to your selections. Descriptor repair follows Vulkan pool operations. Shader and staging repairs check the specific shader, allocator or uploader they are about to use. The standalone executable repairs verify their target instructions and metadata before writing. Oasis discovery checks for the installed driver and requires no version.
@@ -65,7 +69,7 @@ See [patch applicability](patches/steamvr/README.md) for details.
 
 ### How to use the patches
 
-Installation selects all three repairs by default. Your selections are preserved across upgrades; a selected repair intervenes when it recognizes the affected operation. Disabling a required repair can reintroduce crashes.
+Fresh installations start with repairs unselected. Your selections are preserved across upgrades; a selected repair intervenes when it recognizes the affected operation. Disabling a required repair can reintroduce crashes.
 
 Show each patch's purpose, ID and current selection:
 
@@ -79,7 +83,7 @@ Toggle one patch using its number. For example, toggle descriptor cache ownershi
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches 1
 ```
 
-Use `2` for shader/layout compatibility or `3` for upload staging retirement. To toggle the entire set:
+Use `2` for shader/layout compatibility, `3` for upload staging retirement, or `4` for shared resource release. To toggle the entire set:
 
 ```sh
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches all
@@ -99,6 +103,30 @@ The separate [Room Setup exit repair](patches/steamvr/README.md#003a--room-setup
 Pass these options to the AppImage or the installed `~/.local/bin/wmr-gpu-bridge` launcher. SteamVR’s own detailed logs remain in Steam’s `logs` directory.
 
 If FUSE is unavailable, prefix AppImage commands with `APPIMAGE_EXTRACT_AND_RUN=1`.
+
+## SteamVR troubleshooting
+
+With Steam and SteamVR closed, run `./Muxless-VR-Bridge-0.3.2-alpha-x86_64.AppImage --steamvr-tuning` to apply both overrides below. This is optional and can also be run through the installed launcher.
+
+Both settings below go inside the existing `"steamvr"` object in `~/.local/share/Steam/config/steamvr.vrsettings` for the default native Steam install. Close SteamVR before editing the file, then launch SteamVR through the bridge as usual. Remove an override to restore its default behavior.
+
+### Regular missed refreshes with Linux async rendering
+
+Set `"forceDisableLinuxVulkanAsync": true`. The compositor can enable async rendering automatically, so use the force-disable override. Confirm it took effect in the current run:
+
+```sh
+grep 'Async:' ~/.local/share/Steam/logs/vrcompositor.txt | tail -1
+```
+
+Look for `User has force-disabled async render path`. This disables Linux async reprojection, which can affect how missed application frames look under load.
+
+On Fedora 44 with SteamVR 2.19.6, bridge 0.3.1-alpha, an RX 6800M, and a Samsung WMR headset at 90 Hz, the dashboard trace showed alternating 11.1 ms and 22.2 ms headset flip intervals with async enabled. The late frames reached the bridge about 3.1 ms before vblank, while copy submission to fence completion took about 4.0 ms. After the override, the live compositor sample recorded zero drops across 530 frames with intervals around 11.1 ms. This result is for the dashboard on that setup.
+
+### Adjust floor height from the headset
+
+Set `"inHMDRoomSetupDebug": true` to expose SteamVR's hidden in-headset controls. In the VR dashboard, open **Playspace → Adjust Floor Height** and align the virtual floor with the physical floor. Use the floor as the reference because standing height measured without the headset differs from the headset's tracking height.
+
+This control was confirmed working with SteamVR 2.19.6 and Oasis on the Samsung WMR headset above. It adjusts floor height in the existing play area. Persistence across an Oasis tracking loss or restart has yet to be verified.
 
 ## Uninstall
 
