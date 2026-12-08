@@ -497,14 +497,15 @@ static const Patch patches[]={
  {"010","Camera status reply","camera-status.enabled","Prevents the vrserver crash when recentering, Room View or Room Setup query an inactive headset camera."},
  {"011","VR overlay texture release","overlay-texture-release.enabled","Prevents the Steam web helper crash (Steam restarting its window) after a game exits in VR."},
  {"003A","Room Setup exit","room-setup-exit.enabled","Lets Room Setup shut down normally after saving calibration instead of killing its own process."},
- {"012","PipeWire audio metadata","pipewire-audio.enabled","Prevents the vrserver crash when the default audio output is cleared."}
+ {"012","PipeWire audio metadata","pipewire-audio.enabled","Prevents the vrserver crash when the default audio output is cleared."},
+ {"013","Input high-water mark","input-high-water-mark.enabled","Prevents constant game stutter after the headset wakes from standby."}
 };
 static fs::path patchDirectory(){return prefix()/"lib/wmr-gpu-bridge/patches";}
 static bool patchOn(const Patch&p){auto text=read(patchDirectory()/p.file);return text=="1\n"||text=="1";}
 static void patchHelp(){
  const char*rule="------------------------------------------------------------------------";
  std::cout<<rule<<"\nSteamVR patches (independent of the display bridge)\n"<<rule<<"\n\n"
-          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]\n\n"
+          <<"Usage: --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9]\n\n"
           <<"Restart SteamVR to apply changes.\n\n";
  for(size_t i=0;i<sizeof(patches)/sizeof(patches[0]);++i){
   const auto&p=patches[i];
@@ -569,7 +570,7 @@ static void requireSameInstallation(const json&receipt){
 }
 static json togglePatches(std::string target){
  if(target.rfind("SVR-",0)==0)target.erase(0,4);
- if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";else if(target=="5")target="010";else if(target=="6")target="011";else if(target=="7")target="003A";else if(target=="8")target="012";
+ if(target=="1")target="001";else if(target=="2")target="002";else if(target=="3")target="006";else if(target=="4")target="009";else if(target=="5")target="010";else if(target=="6")target="011";else if(target=="7")target="003A";else if(target=="8")target="012";else if(target=="9")target="013";
  if(target!="all"&&std::none_of(std::begin(patches),std::end(patches),[&](const Patch&p){return target==p.id;}))throw std::runtime_error("Unknown patch ID; use --toggle-patches help");
  ManagerLock lock;auto receiptFile=state()/"install-receipt.json";auto receipt=readJson(receiptFile);
  if(!fs::exists(receiptFile))throw std::runtime_error("Install the AppImage before changing patches");
@@ -809,7 +810,7 @@ int main(int argc,char**argv){try{
   }
  }
  if(operation=="--version"){std::cout<<MUXLESS_VR_BRIDGE_VERSION<<"\n";return 0;}
- if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]\n          --steamvr-tuning\n          --room-setup-fix [status | restore]\n          --pipewire-audio-fix [status | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
+ if(operation=="--help"){std::cout<<"Muxless VR Bridge " MUXLESS_VR_BRIDGE_VERSION "\nCommands: --install, --uninstall, --doctor [--json], --verify [--runtime], --logs [--follow]\n          --toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9]\n          --steamvr-tuning\n          --room-setup-fix [status | restore]\n          --pipewire-audio-fix [status | restore]\nThe AppImage bundles the independent SteamVR patchset.\n";return 0;}
  if(operation=="--toggle-patches"){
   if(target=="help"){patchHelp();return 0;}print(togglePatches(target),machine);return 0;
  }

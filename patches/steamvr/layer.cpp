@@ -16,6 +16,8 @@
 #include "shared_resource_release.hpp"
 #include "overlay_texture_release.hpp"
 #include "room_setup_exit.hpp"
+#include "input_high_water_mark.hpp"
+#include <atomic>
 namespace {
 struct Instance {VkInstance handle;PFN_vkGetInstanceProcAddr gipa;};
 // The next layer's functions the transfer-ring hooks call, resolved once per
@@ -89,6 +91,24 @@ Instance instanceFor(VkPhysicalDevice h){std::lock_guard<std::mutex>lock(mutex);
 template<class T> Device&deviceFor(T h){std::lock_guard<std::mutex>lock(mutex);return *devices.at(key(h));}
 std::shared_ptr<Usage> usageFor(VkDevice d){std::lock_guard<std::mutex>lock(mutex);auto&u=usage[key(d)];if(!u)u=std::make_shared<Usage>();return u;}
 #include "shader_adapter.hpp"
+// SteamVR's client creates command pools for its renderer right after it
+// loads and before a game's input runs; repair at the first one that finds it.
+std::atomic<bool> inputSettled{false};
+VKAPI_ATTR VkResult VKAPI_CALL inputCreateCommandPool(VkDevice d,const VkCommandPoolCreateInfo*c,const VkAllocationCallbacks*a,VkCommandPool*out){
+ auto result=reinterpret_cast<PFN_vkCreateCommandPool>(deviceFor(d).gdpa(d,"vkCreateCommandPool"))(d,c,a,out);
+ if(inputSettled.load(std::memory_order_acquire))return result;
+ static auto&lock=*new std::mutex;std::lock_guard<std::mutex>guard(lock);
+ if(inputSettled.load(std::memory_order_relaxed))return result;
+ const auto repair=inputHighWaterMark::install();
+ if(repair==inputHighWaterMark::Result::pending)return result;
+ inputSettled.store(true,std::memory_order_release);
+ std::fprintf(stderr,"STEAMVR_PATCHES input_high_water_mark=%s\n",inputHighWaterMark::describe(repair));
+ return result;
+}
+bool inputEnabled(){
+ static const bool enabled=configured("input-high-water-mark.enabled");
+ return enabled;
+}
 VKAPI_ATTR VkResult VKAPI_CALL createPool(VkDevice d,const VkDescriptorPoolCreateInfo*c,const VkAllocationCallbacks*a,VkDescriptorPool*out){
  auto&ds=deviceFor(d);auto result=ds.createPool(d,c,a,out);
  if(result==VK_SUCCESS&&ds.arena){try{ds.arena->track(*out,*c,a);}catch(const std::bad_alloc&){reinterpret_cast<PFN_vkDestroyDescriptorPool>(ds.gdpa(d,"vkDestroyDescriptorPool"))(d,*out,a);*out=VK_NULL_HANDLE;return VK_ERROR_OUT_OF_HOST_MEMORY;}}
@@ -190,6 +210,8 @@ VKAPI_ATTR VkResult VKAPI_CALL ringSubmit(VkQueue q,uint32_t n,const VkSubmitInf
  return result;
 }
 PFN_vkVoidFunction observationHook(const char*n){
+ if(!std::strcmp(n,"vkCreateCommandPool")&&inputEnabled()&&!inputSettled.load(std::memory_order_relaxed))
+  return reinterpret_cast<PFN_vkVoidFunction>(inputCreateCommandPool);
  if(!inCompositor())return nullptr;
  if(auto shader=ShaderAdapter::hook(n))return shader;
  #define OBS(name,fn) if(!std::strcmp(n,name))return reinterpret_cast<PFN_vkVoidFunction>(fn)

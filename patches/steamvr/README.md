@@ -32,7 +32,7 @@ SteamVR's client library creates a Vulkan instance inside the web helper, so the
 
 ## Controls
 
-`--toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8]` on the AppImage or installed launcher changes installation-owned settings. Both `-toggle-patches` and `SVR-001`-style IDs are accepted. IDs `1` to `8` select SVR-001, SVR-002, SVR-006, SVR-009, SVR-010, SVR-011, SVR-003A and SVR-012 respectively; the older IDs remain accepted. Restart SteamVR to apply them, and Steam as well for SVR-011. Diagnostics are not enabled by these switches.
+`--toggle-patches [help | all | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9]` on the AppImage or installed launcher changes installation-owned settings. Both `-toggle-patches` and `SVR-001`-style IDs are accepted. IDs `1` to `9` select SVR-001, SVR-002, SVR-006, SVR-009, SVR-010, SVR-011, SVR-003A, SVR-012 and SVR-013 respectively; the older IDs remain accepted. Restart SteamVR to apply them, and Steam as well for SVR-011. Diagnostics are not enabled by these switches.
 
 Settings live under `PREFIX/lib/wmr-gpu-bridge/patches/`, within the frozen removal protocol’s ownership scope. The launcher passes that directory through `MUXLESS_STEAMVR_PATCH_CONFIG`. Settings are checksummed in the install receipt and changed with a write-ahead ownership record; upgrades preserve them, and a newly added repair starts selected. The original development XDG location is a fallback only when that environment variable is absent.
 
@@ -47,6 +47,12 @@ Room Setup is a Unity application that uses Vulkan, so the patch layer loads in 
 On affected Linux SteamVR executables, clearing the configured default audio output sends a null metadata value to `vrserver`, which aborts in `strstr`. The repair routes the callback's entry through a guard in the padding after it. A null value returns early; populated values continue through the original path.
 
 The inert `vrserver` driver applies it in memory when SteamVR starts, next to SVR-010. The callback must be a unique instruction match; only its call displacement may differ between builds. Its unwind entry is found through `.eh_frame_hdr` and must have exactly the stock range. That range is widened first so that the guard is covered before it can run. The file is not edited.
+
+## 013 — Input high-water mark
+
+SteamVR's client library (`vrclient.so`), loaded in every OpenVR game, sizes each frame's per-device input vector by a high-water mark that starts at twice the game's action count. When a frame's vector had to grow, its slack is added to the mark (`[Input] Previous frame overflowed per-device vector … Bumping up the high water mark.`), and nothing lowers it again. Every later frame allocates and value-initialises a vector of that many 32-byte entries. Input that accumulates while the headset is in standby overflows the first frame after it wakes. In Blade & Sorcery one wake raised the mark from 68 to 1,014,304, so each frame then cleared 32 MB on the game's main thread, which cost about 20 dropped frames per second until the game was restarted.
+
+`vrclient.so` creates command pools for its renderer through the Vulkan loader right after it loads, before a game's input runs, on a device that passes through the patch layer. At the first such call in any process where the library is loaded, `input_high_water_mark.hpp` requires a unique match of the bump: the instructions that add the slack to `[r12+0x2b0]` and store it, preceded by the load of that log message's text. It changes the store's opcode byte (`89` → `8b`), so the instruction reloads the unchanged mark instead. A burst frame still grows its own vector once. A site that already reads `8b` counts as repaired. Any other count, instruction or message, including a fixed SteamVR, leaves the library unchanged and logs `STEAMVR_PATCHES input_high_water_mark=not-found`. OpenGL-only games do not load the layer.
 
 ## Files edited by earlier releases
 

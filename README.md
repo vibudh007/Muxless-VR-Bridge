@@ -39,7 +39,7 @@ The `wmr-gpu-bridge` filename and installation receipt paths remain stable for c
 
 ## SteamVR patches
 
-The AppImage bundles eight repairs. A separate patch layer carries four for the SteamVR compositor, one for Steam's web helper and one for Room Setup. An inert SteamVR driver loaded by `vrserver` carries the other two. All of them run in memory; none edits a SteamVR file. New repairs start enabled. Updates preserve existing selections.
+The AppImage bundles nine repairs. A separate patch layer carries four for the SteamVR compositor, one for Steam's web helper, one for Room Setup and one for games. An inert SteamVR driver loaded by `vrserver` carries the other two. All of them run in memory; none edits a SteamVR file. New repairs start enabled. Updates preserve existing selections.
 
 ### 1 — Descriptor cache ownership
 
@@ -87,9 +87,15 @@ Guards the recognized compositor cleanup routine against dispatch through a stal
 
 **Repair:** The inert driver from patch 5 adds a check for the empty value when the handler's instructions and unwind data match exactly. See [patch applicability](patches/steamvr/README.md#012--pipewire-audio-metadata).
 
+### 9 — Input high-water mark
+
+**Problem:** After the headset wakes from standby, a game that kept running while it slept can stutter constantly until it is restarted. Input that piled up during standby overflows SteamVR's per-frame input buffer once, and SteamVR then keeps that size for good, allocating and clearing it on the game's main thread every frame (32 MB per frame was measured in Blade & Sorcery).
+
+**Repair:** SteamVR's client library runs inside each game and loads the patch layer through the game's Vulkan use. When the overflow handling matches exactly, the patch stops it from raising the buffer size, so a burst costs one frame. It needs Steam started with `wmr-gpu-bridge --steam`. See [patch applicability](patches/steamvr/README.md#013--input-high-water-mark).
+
 ### Supported builds and safeguards
 
-The Vulkan repairs activate in the SteamVR compositor according to your selections. Descriptor repair follows Vulkan pool operations. Shader and staging repairs check the shader structure, allocator or uploader they are about to use. The standalone executable repairs locate their target from the file's own instructions and metadata before writing. No repair is pinned to a SteamVR version; each one stays inactive when its target no longer matches exactly. Oasis discovery checks for the installed driver and requires no version.
+The Vulkan repairs activate in the SteamVR compositor according to your selections; the input repair activates in any process where SteamVR's client library is loaded. Descriptor repair follows Vulkan pool operations. Shader and staging repairs check the shader structure, allocator or uploader they are about to use. The standalone executable repairs locate their target from the file's own instructions and metadata before writing. No repair is pinned to a SteamVR version; each one stays inactive when its target no longer matches exactly. Oasis discovery checks for the installed driver and requires no version.
 
 See [patch applicability](patches/steamvr/README.md) for details.
 
@@ -109,7 +115,7 @@ Toggle one patch using its number. For example, toggle descriptor cache ownershi
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches 1
 ```
 
-Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` for shared resource release, `5` for camera status reply, `6` for VR overlay texture release, `7` for Room Setup exit, or `8` for PipeWire audio metadata. To toggle the entire set:
+Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` for shared resource release, `5` for camera status reply, `6` for VR overlay texture release, `7` for Room Setup exit, `8` for PipeWire audio metadata, or `9` for input high-water mark. To toggle the entire set:
 
 ```sh
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --toggle-patches all
