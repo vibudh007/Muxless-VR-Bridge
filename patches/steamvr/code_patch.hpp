@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -47,6 +48,9 @@ inline int protection(uintptr_t first, uintptr_t last) {
 // Writes `size` bytes at `at`. An aligned 4- or 8-byte write is one store, so
 // code running there executes either the old or the new instruction.
 inline bool write(void *at, const void *bytes, size_t size) {
+    // One writer at a time, so no write restores a protection another changed.
+    static std::mutex serial;
+    const std::lock_guard lock(serial);
     const auto address = reinterpret_cast<uintptr_t>(at), page = pageSize();
     const auto first = address & ~(page - 1), last = (address + size + page - 1) & ~(page - 1);
     auto *region = reinterpret_cast<void *>(first);

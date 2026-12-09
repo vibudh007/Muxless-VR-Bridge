@@ -1,8 +1,7 @@
-/shim/build/
-/shim/build-portable/
-/shim/build-desktop-fixture/
-/shim/dist/
+/build/
+/build-portable/
+/build-desktop-fixture/
+/dist/
+# pre-0.4.0 output locations
+/shim/
 __pycache__/
-
-# Distribution binaries are uploaded as GitHub Release assets.
-/releases/

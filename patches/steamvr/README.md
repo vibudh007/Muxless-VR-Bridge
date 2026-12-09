@@ -1,6 +1,6 @@
 # SteamVR runtime patchset
 
-This library is packaged with Muxless VR Bridge and runs independently of the display transport. Selected repairs are available in the SteamVR compositor and in Steam's web helper across versions. No repair is tied to a SteamVR version. Each one identifies its target from what it observes: Vulkan objects, a unique instruction match, or a file's own metadata. It stays inactive, and says so in the log or in `status`, when nothing matches exactly. Repairs that edit a running process's code keep each page's existing protection and add write access only for the write; where the system refuses that, they write through `/proc/self/mem`. A refused write leaves that repair inactive.
+This library is packaged with Muxless VR Bridge and runs independently of the display transport. Repairs run where their target lives: the SteamVR compositor, vrserver, Room Setup, Steam's web helper and OpenVR games. No repair is tied to a SteamVR version. Each one identifies its target from what it observes: Vulkan objects, a unique instruction match, or a file's own metadata. It stays inactive, and says so in the log or in `status`, when nothing matches exactly. Repairs that edit a running process's code keep each page's existing protection and add write access only for the write; where the system refuses that, they write through `/proc/self/mem`. A refused write leaves that repair inactive.
 
 ## 001 — Descriptor cache ownership
 

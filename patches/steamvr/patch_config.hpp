@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdlib>
 #include <string>
+#include "registry.hpp"
 inline std::string patchConfigDirectory() {
     if (const char *p = getenv("MUXLESS_STEAMVR_PATCH_CONFIG"))
         if (*p) return p;

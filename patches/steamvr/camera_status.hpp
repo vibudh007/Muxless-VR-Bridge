@@ -84,7 +84,7 @@ inline Scan scanExecutable() {
         for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
             const auto &segment = info->dlpi_phdr[i];
             if (segment.p_type != PT_LOAD || !(segment.p_flags & PF_X)) continue;
-            const std::string_view code(reinterpret_cast<const char *>(info->dlpi_addr + segment.p_vaddr), segment.p_memsz);
+            const std::string_view code(reinterpret_cast<const char *>(info->dlpi_addr + segment.p_vaddr), segment.p_filesz);
             find(code, stock, result.stock);
             find(code, repaired, result.repaired);
         }

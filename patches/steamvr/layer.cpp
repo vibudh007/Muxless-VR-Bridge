@@ -1,4 +1,4 @@
-// Independent SteamVR diagnostic workaround; no dependency on Muxless VR Bridge.
+// SteamVR runtime repairs as a Vulkan layer; no dependency on Muxless VR Bridge's core.
 #include <vulkan/vk_layer.h>
 #include "patch_config.hpp"
 #include <cstdio>
@@ -6,7 +6,6 @@
 #include <fstream>
 #include <execinfo.h>
 #include <memory>
-#include <chrono>
 #include <mutex>
 #include <unordered_map>
 #include <unistd.h>
@@ -68,18 +67,18 @@ bool patchSelected(const char*filename){return inCompositor()&&configured(filena
 void repairRoomSetup(){
  static auto&lock=*new std::mutex;static bool settled=false,waiting=false;
  std::lock_guard<std::mutex>guard(lock);
- if(settled||processName()!="steamvr_room_setup"||!configured("room-setup-exit.enabled"))return;
+ if(settled||processName()!="steamvr_room_setup"||!configured(steamvrPatches::roomSetupExit.file))return;
  const auto result=steamvrRoomSetup::install();
  if(result==steamvrRoomSetup::Result::pending&&std::exchange(waiting,true))return;
  settled=result!=steamvrRoomSetup::Result::pending;
  std::fprintf(stderr,"STEAMVR_PATCHES room_setup_exit=%s\n",steamvrRoomSetup::describe(result));
 }
 bool descriptorEnabled(){
- static const bool enabled=patchSelected("descriptor-arena.enabled");
+ static const bool enabled=patchSelected(steamvrPatches::descriptorArena.file);
  return enabled;
 }
 bool ringEnabled(){
- static const bool enabled=patchSelected("transfer-ring.enabled");
+ static const bool enabled=patchSelected(steamvrPatches::transferRing.file);
  return enabled;
 }
 // Optional diagnostic: logs descriptor pool and set traffic. Off by default.
@@ -106,7 +105,7 @@ VKAPI_ATTR VkResult VKAPI_CALL inputCreateCommandPool(VkDevice d,const VkCommand
  return result;
 }
 bool inputEnabled(){
- static const bool enabled=configured("input-high-water-mark.enabled");
+ static const bool enabled=configured(steamvrPatches::inputHighWaterMark.file);
  return enabled;
 }
 VKAPI_ATTR VkResult VKAPI_CALL createPool(VkDevice d,const VkDescriptorPoolCreateInfo*c,const VkAllocationCallbacks*a,VkDescriptorPool*out){
@@ -191,8 +190,9 @@ VKAPI_ATTR void VKAPI_CALL ringCopy(VkCommandBuffer c,VkBuffer src,VkBuffer dst,
 VKAPI_ATTR void VKAPI_CALL ringImage(VkCommandBuffer c,VkBuffer src,VkImage dst,VkImageLayout l,uint32_t n,const VkBufferImageCopy*r){auto&d=deviceFor(c);if(d.ring)d.ring->copy(c,src,UINT64_MAX);d.next.image(c,src,dst,l,n,r);}
 VKAPI_ATTR void VKAPI_CALL ringExecute(VkCommandBuffer c,uint32_t n,const VkCommandBuffer*cmds){auto&d=deviceFor(c);if(d.ring)d.ring->unsupported();d.next.execute(c,n,cmds);}
 template<bool Khr> VkResult submit2(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){auto&d=deviceFor(q);if(d.ring)d.ring->unsupported();return d.next.submit2[Khr](q,n,i,f);}
-template<bool Khr> void copy2(VkCommandBuffer c,const VkCopyBufferInfo2*i){auto&d=deviceFor(c);if(d.ring)d.ring->unsupported();d.next.copy2[Khr](c,i);}
-template<bool Khr> void image2(VkCommandBuffer c,const VkCopyBufferToImageInfo2*i){auto&d=deviceFor(c);if(d.ring)d.ring->unsupported();d.next.image2[Khr](c,i);}
+// The *2 copies stop the ring, but a spill they read from must still outlive the recording.
+template<bool Khr> void copy2(VkCommandBuffer c,const VkCopyBufferInfo2*i){auto&d=deviceFor(c);if(d.ring){d.ring->copy(c,i->srcBuffer,UINT64_MAX);d.ring->unsupported();}d.next.copy2[Khr](c,i);}
+template<bool Khr> void image2(VkCommandBuffer c,const VkCopyBufferToImageInfo2*i){auto&d=deviceFor(c);if(d.ring){d.ring->copy(c,i->srcBuffer,UINT64_MAX);d.ring->unsupported();}d.next.image2[Khr](c,i);}
 VKAPI_ATTR VkResult VKAPI_CALL ringSubmit2(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){return submit2<false>(q,n,i,f);}
 VKAPI_ATTR VkResult VKAPI_CALL ringSubmit2KHR(VkQueue q,uint32_t n,const VkSubmitInfo2*i,VkFence f){return submit2<true>(q,n,i,f);}
 VKAPI_ATTR void VKAPI_CALL ringCopy2(VkCommandBuffer c,const VkCopyBufferInfo2*i){copy2<false>(c,i);}
@@ -230,7 +230,7 @@ PFN_vkVoidFunction observationHook(const char*n){
 }
 VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice d,const VkAllocationCallbacks*a){
  std::unique_ptr<Device> state;
- {std::lock_guard<std::mutex>lock(mutex);auto i=devices.find(key(d));state=std::move(i->second);devices.erase(i);usage.erase(key(d));}
+ {std::lock_guard<std::mutex>lock(mutex);auto i=devices.find(key(d));if(i==devices.end())return;state=std::move(i->second);devices.erase(i);usage.erase(key(d));}
  ShaderAdapter::cleanup(d);if(state->ring){nativeUpload::forget(state->ring);state->ring->cleanup();}
  state->destroy(d,a);
 }
@@ -245,9 +245,12 @@ VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo*c,const
  auto next=chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;chain->u.pLayerInfo=chain->u.pLayerInfo->pNext;
  auto result=reinterpret_cast<PFN_vkCreateInstance>(next(VK_NULL_HANDLE,"vkCreateInstance"))(c,a,out);
  // SteamVR's client library creates an instance in Steam's web helper too.
- if(result==VK_SUCCESS&&processName()=="steamwebhelper"&&configured("overlay-texture-release.enabled")&&!overlayTextureRelease::install())
-  std::fputs("STEAMWEBHELPER_OVERLAY_TEXTURE operation not recognized; repair inactive\n",stderr);
- if(result==VK_SUCCESS)repairRoomSetup();
+ // A repair that fails (even out of memory) stays inactive; the instance is unaffected.
+ if(result==VK_SUCCESS)try{
+  if(processName()=="steamwebhelper"&&configured(steamvrPatches::overlayTextureRelease.file)&&!overlayTextureRelease::install())
+   std::fputs("STEAMWEBHELPER_OVERLAY_TEXTURE operation not recognized; repair inactive\n",stderr);
+  repairRoomSetup();
+ }catch(...){std::fputs("STEAMVR_PATCHES instance-time repair failed; inactive\n",stderr);}
  if(result==VK_SUCCESS){std::lock_guard<std::mutex>lock(mutex);instances[key(*out)]={*out,next};}return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCreateInfo*c,const VkAllocationCallbacks*a,VkDevice*out){
@@ -278,7 +281,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice h,const VkDeviceCre
    d->ring=std::make_shared<TransferRing>(TransferRing::Driver{*out,gdpa,memory});
    if(!nativeUpload::install())std::fprintf(stderr,"STEAMVR_RING uploader signature not recognized; retirement only\n");
   }
-  if(patchSelected("shared-resource-release.enabled")&&!sharedResourceRelease::install())
+  if(patchSelected(steamvrPatches::sharedResourceRelease.file)&&!sharedResourceRelease::install())
    std::fprintf(stderr,"STEAMVR_SHARED_RESOURCE compositor operation not recognized; repair inactive\n");
   const bool shader=inCompositor()&&ShaderAdapter::enabled();
   if(inCompositor())

@@ -19,7 +19,7 @@
 class TransferRing {
 public:
  struct Fields {uintptr_t mapped;VkBuffer buffer;VkDeviceMemory memory;uint64_t used;};
- struct Buffer {VkDeviceSize size;VkBufferUsageFlags usage;VkDeviceMemory memory=VK_NULL_HANDLE;VkDeviceSize offset=0;};
+ struct Buffer {VkDeviceSize size;VkDeviceMemory memory=VK_NULL_HANDLE;VkDeviceSize offset=0;};
  struct Command {bool ended=false,submitted=false;uint64_t serial=0;};
  struct Ring {uintptr_t slot;Fields identity;uint64_t capacity;pid_t owner=0;bool disabled=false;uint64_t lastEnd=UINT64_MAX,resets=0,lastSerial=0;std::unordered_map<VkCommandBuffer,Command> commands;};
  struct Completion {VkFence fence;uint64_t serial;};
@@ -44,7 +44,7 @@ public:
  static bool writeCursor(uintptr_t address){uint64_t zero=0;iovec a{&zero,8},b{reinterpret_cast<void*>(address+offsetof(Fields,used)),8};return process_vm_writev(getpid(),&a,1,&b,1,0)==8;}
  // Candidates: transfer-source-only buffers. A ring is validated at mapping,
  // and its capacity is the buffer's own size.
- void created(VkBuffer b,const VkBufferCreateInfo&c){if(c.usage==VK_BUFFER_USAGE_TRANSFER_SRC_BIT){std::lock_guard<std::mutex>g(lock);buffers[b]={c.size,c.usage};}}
+ void created(VkBuffer b,const VkBufferCreateInfo&c){if(c.usage==VK_BUFFER_USAGE_TRANSFER_SRC_BIT){std::lock_guard<std::mutex>g(lock);buffers[b]={c.size};}}
  void bound(VkBuffer b,VkDeviceMemory m,VkDeviceSize offset){std::lock_guard<std::mutex>g(lock);auto i=buffers.find(b);if(i!=buffers.end()){i->second.memory=m;i->second.offset=offset;}}
  bool mapped(VkDeviceMemory memory,VkDeviceSize offset,VkDeviceSize size,void**out){
   if(offset)return false;
@@ -68,7 +68,7 @@ public:
   std::lock_guard<std::mutex>g(lock);Fields f{};
   if(!read(slot,f)||!size||(size<=65535&&size%4==0))return {};
   auto ri=rings.find(f.buffer);if(ri==rings.end())return {};
-  auto&r=ri->second;if(size>=r.capacity||f.used>=r.capacity||size<r.capacity-f.used||r.slot!=slot||r.identity.mapped!=f.mapped||r.identity.memory!=f.memory||!sameThread(r))return {};
+  auto&r=ri->second;if(r.disabled||size>=r.capacity||f.used>=r.capacity||size<r.capacity-f.used||r.slot!=slot||r.identity.mapped!=f.mapped||r.identity.memory!=f.memory||!sameThread(r))return {};
   auto unavailable=[](const char*stage)->std::optional<SpillScope>{std::fprintf(stderr,"STEAMVR_RING overflow staging unavailable: %s\n",stage);return {};};
   Spill a{};VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bc.size=size;bc.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;bc.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
   if(vk.createBuffer(driver.device,&bc,nullptr,&a.buffer)!=VK_SUCCESS)return unavailable("create buffer");

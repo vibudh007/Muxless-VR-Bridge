@@ -4,9 +4,9 @@ Run SteamVR on a laptop’s discrete GPU when the headset’s display connector 
 
 SteamVR composes the headset image on the discrete GPU. The bridge uses a Vulkan GPU copy to place the full uncompressed frame in a DMA-BUF and queues it to the display-owning GPU through the runtime’s DRM lease. A Linux sync-file fence orders scanout after the copy. The bridge uses the headset’s advertised display mode and real KMS timing.
 
-The headset path requires a render device with Vulkan DMA-BUF and sync-file support and a display plane that can import a compatible linear framebuffer. On Wayland the compositor must grant the runtime a DRM lease for the headset connector. SteamVR is the supported runtime. The independent SteamVR patches are enabled by default and can be switched off individually.
+The headset path requires a render device with Vulkan DMA-BUF and sync-file support and a display plane that can import a compatible linear framebuffer. The desktop must lease the headset connector to the runtime: Wayland compositors through the DRM lease protocol, X servers through RandR leasing. Both sessions use the same lease, copy and presenter, so they behave and perform identically. The independent SteamVR patches are enabled by default and can be switched off individually.
 
-The display copy runs as a high-priority GPU queue when the driver allows it. The virtual display signals its vblank events early by the measured copy time, so the copy fits before the headset's real vblank. The bridge's event thread asks for real-time scheduling, or a raised nice level when that is refused. None of these changes need configuration. Each falls back to default behaviour when the system refuses it. When it raises the queue priority, the bridge also requests one idle default-priority queue in a queue family SteamVR does not use. RADV (Mesa 26.3.1) creates a GPU context only for the priorities an application requests, and its cross-GPU present path then submits through a missing default-priority context, so SteamVR fails with error 303. The idle queue avoids this. If no such family exists, the bridge leaves all priorities unchanged. When the launcher wraps a command (SteamVR, through its launch option), it sets `WINEDEBUG=-all` unless you set it, so Wine-hosted headset drivers such as Oasis stop flooding the SteamVR log.
+The display copy runs as a high-priority GPU queue when the driver allows it. The virtual display signals its vblank events early by the measured copy time, so the copy fits before the headset's real vblank. The bridge's event thread asks for real-time scheduling, or a raised nice level when that is refused. None of these changes need configuration. Each falls back to default behaviour when the system refuses it. When it raises the queue priority, the bridge also requests one idle default-priority queue in a queue family SteamVR does not use. RADV (Mesa 26.3.1) creates a GPU context only for the priorities an application requests, and its cross-GPU present path then submits through a missing default-priority context, so SteamVR fails with error 303. The idle queue avoids this. If no such family exists, the bridge leaves all priorities unchanged. When the launcher wraps SteamVR's own launch, it sets `WINEDEBUG=-all` unless you set it, so Wine-hosted headset drivers such as Oasis stop flooding the SteamVR log.
 
 Notice: This software was developed with the help of LLMs.
 
@@ -19,7 +19,7 @@ chmod +x Muxless-VR-Bridge-0.3-x86_64.AppImage
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --install
 ```
 
-Installation checks dependencies, installs the bridge for your user, and configures SteamVR’s launch option in existing Steam profiles. If SteamVR has yet to appear in a Steam profile, the installer prints the launch option to put in **SteamVR → Properties → Launch Options**. If the GPU advertises a VR power profile, the installer asks once for administrator approval to install the [profile helper](runtime/README.md) in `/usr/local/libexec/muxless-vr-bridge/`. An installation with a different `WMR_BRIDGE_PREFIX` or `XDG_DATA_HOME` is refused until the earlier one is uninstalled with its own settings.
+Installation checks dependencies, installs the bridge for your user, and configures SteamVR’s launch option in existing Steam profiles. If SteamVR has yet to appear in a Steam profile, the installer prints the launch option to put in **SteamVR → Properties → Launch Options**. If the GPU advertises a VR power profile, the installer asks once for administrator approval to install the [profile helper](userspace/modules/profile/README.md) in `/usr/local/libexec/muxless-vr-bridge/`. An installation with a different `WMR_BRIDGE_PREFIX` or `XDG_DATA_HOME` is refused until the earlier one is uninstalled with its own settings.
 
 Start Steam on the discrete GPU:
 
@@ -125,12 +125,23 @@ Use `2` for shader/layout compatibility, `3` for upload staging retirement, `4` 
 
 Earlier releases applied Room Setup exit and PipeWire audio metadata as file edits. To undo such an edit, close SteamVR and run `--room-setup-fix restore` or `--pipewire-audio-fix restore`; `status` reports the file's state. See [files edited by earlier releases](patches/steamvr/README.md#files-edited-by-earlier-releases).
 
+## Runtimes
+
+The display bridge itself does not depend on a VR runtime. It activates in any Vulkan compositor that asks for direct display access. The launcher hands each launch to the runtime module that recognises it:
+
+- **SteamVR (supported).** Its launch option (`wmr-gpu-bridge %command%`) and `wmr-gpu-bridge --steam` are recognised. Only these launches enable the SteamVR patches.
+- **Monado.** Set a game's launch option to `"/path/to/wmr-gpu-bridge" %command%` (the same form as SteamVR's). When no SteamVR session is running, the launcher starts the installed `monado-service` through the bridge, points the game at it, and stops the service when the game exits. If a service is already running, it is used; one started without the bridge is reported, because it cannot drive a muxless headset. OpenXR games work directly. OpenVR games use an OpenVR-on-OpenXR layer: xrizer (preferred) or OpenComposite, found in `~/.local/share/xrizer`, `~/.local/share/opencomposite` or `/usr/lib{64,}`. Games in Steam's runtime container work too. Monado itself is used as installed.
+
+  Each game process loads Monado's client library for its own architecture, so 32-bit games (for example Source-engine VR mods) need 32-bit builds of the client and the layer (`bin/vrclient.so` beside `bin/linux64/vrclient.so`). The launcher takes the service's own client, then any Monado runtime installed in `openxr/1/*.json` under the XDG data directories (such as `~/.local/share/openxr/1/`), then the active registrations in `openxr/1/active_runtime*.json` under the XDG config directories. Your active OpenXR runtime is left unchanged. A launch then sees every architecture found through one manifest in `$XDG_RUNTIME_DIR/muxless-vr-bridge/openxr`. `--doctor` and each run's log list the architectures covered, for example `OpenXR clients: x86_64 i686; OpenVR layer: ~/.local/share/xrizer`; the layer is marked `(64-bit only)` when its 32-bit build is missing.
+
+Any other wrapped command runs on the discrete GPU with the bridge available and no runtime-specific changes. Installation needs at least one supported runtime.
+
 ## Check an installation
 
-- `--doctor`: discover SteamVR and report host-library, Vulkan and Wayland capabilities. Oasis is reported if installed, but its absence does not block installation. Use it when installation or GPU/display discovery fails. Advertised support is not a headset presentation test.
+- `--doctor`: discover installed VR runtimes and report each GPU (including its effective PCIe link, the slowest hop to its root port), host-library, Vulkan and Wayland capabilities. Oasis is reported if installed, but its absence does not block installation. Use it when installation or GPU/display discovery fails. Advertised support is not a headset presentation test.
 - `--verify` checks the receipt, layer activation settings, loader order and library loading. Use it after installation or an upgrade.
 - `--verify --runtime` also looks for the installed bridge and its activation environment in the running compositor. Linux permissions can make this check unverifiable. The compositor log records the DRM lease, tested mode and buffer layout, and `first headset page flip` when scanout begins.
-- `--logs --follow`: follow the newest managed command’s error log. SteamVR launches made through the installed wrapper create session directories under `${XDG_STATE_HOME:-$HOME/.local/state}/wmr-gpu-bridge/runs/`; the last three are kept. The bridge logs startup and errors, without per-frame tracing.
+- `--logs --follow`: follow the newest managed command’s error log. Launches made through the installed wrapper create session directories under `${XDG_STATE_HOME:-$HOME/.local/state}/wmr-gpu-bridge/runs/`; the last three finished runs are kept, and a run still in use (such as the Steam session) always stays. The bridge logs startup, errors and a 10-second headset summary, without per-frame tracing; each process's bridge lines are also kept with timestamps in `core-<pid>.log` in the same directory.
 
 Pass these options to the AppImage or the installed `~/.local/bin/wmr-gpu-bridge` launcher. SteamVR’s own detailed logs remain in Steam’s `logs` directory.
 
@@ -168,36 +179,35 @@ Close SteamVR and fully quit Steam, then run:
 ./Muxless-VR-Bridge-0.3-x86_64.AppImage --uninstall
 ```
 
-The schema-1 removal protocol supports uninstalling across package versions. It removes owned files and the bridge’s SteamVR launch wrapper, restores a launch option that still holds exactly what the installer wrote to its earlier value, preserves modified files, logs and calibration, and does not require Oasis or a working GPU. If the installer placed the VR profile helper, uninstall asks for administrator approval once more to remove it; if declined, it prints the command that removes it. A Steam profile or `openvrpaths.vrpath` that cannot be parsed is left untouched and named, unless it still starts the bridge, in which case nothing is changed. New versions retain the same receipt location and allowed file layout so older uninstallers can remove them. See [the removal protocol](shim/appimage/REMOVAL-PROTOCOL.md).
+The schema-1 removal protocol supports uninstalling across package versions. It removes owned files and the bridge’s SteamVR launch wrapper, restores a launch option that still holds exactly what the installer wrote to its earlier value, preserves modified files, logs and calibration, and does not require Oasis or a working GPU. If the installer placed the VR profile helper, uninstall asks for administrator approval once more to remove it; if declined, it prints the command that removes it. A Steam profile or `openvrpaths.vrpath` that cannot be parsed is left untouched and named, unless it still starts the bridge, in which case nothing is changed. New versions retain the same receipt location and allowed file layout so older uninstallers can remove them. See [the removal protocol](packaging/appimage/REMOVAL-PROTOCOL.md).
 
 ## Build from source
 
 For a native build, install a C++17 compiler, pkg-config, libdrm development files, Vulkan 1.4 headers and loader development files, and Wayland client development files for the diagnostic probe.
 
 ```sh
-./shim/build.sh
+./build.sh
 ```
 
-Executables and both libraries are written to `shim/build/`. Native builds use the host’s C++ runtime and libc.
+Executables and both libraries are written to `build/`. Native builds use the host’s C++ runtime and libc.
 
-The laptop-window benchmark is a developer build selected with `./shim/build.sh --desktop-fixture`. It also requires `wayland-scanner`, Wayland protocols, and X11/XRandR headers.
+The laptop-window benchmark is a developer build selected with `./build.sh --desktop-fixture`. It also requires `wayland-scanner`, Wayland protocols, and X11/XRandR headers.
 
 To build the distributable AppImage, install Python 3 and rootless Podman. Uncached builds fetch the pinned container, build tools and Vulkan headers.
 
 ```sh
-./shim/appimage/build.sh
+./packaging/appimage/build.sh
 ```
 
-The build verifies its pinned inputs, installs exact package versions in the container, and compiles against glibc 2.28 with static C++ runtimes. The image filesystem uses `SOURCE_DATE_EPOCH` (default: the last commit time) for its timestamps. appimagetool is cached, hash-checked, in `${XDG_CACHE_HOME:-~/.cache}/muxless-vr-bridge/`. The AppImage and its SHA-256 sidecar are written to `shim/dist/` using `shim/VERSION` in the existing filename format. The bridge uses the host Vulkan stack and libdrm. The diagnostic probe also uses the Wayland client library. The packaged target is native Steam on x86-64 glibc Linux.
+The build verifies its pinned inputs, installs exact package versions in the container, and compiles against glibc 2.28 with static C++ runtimes. The image filesystem uses `SOURCE_DATE_EPOCH` (default: the last commit time) for its timestamps. appimagetool is cached, hash-checked, in `${XDG_CACHE_HOME:-~/.cache}/muxless-vr-bridge/`. The AppImage and its SHA-256 sidecar are written to `dist/` using `VERSION` in the existing filename format. The bridge uses the host Vulkan stack and libdrm. The diagnostic probe also uses the Wayland client library. The packaged target is native Steam on x86-64 glibc Linux.
 
-Run `./shim/appimage/build.sh --payload-only` to build the same portable libraries and executables in `shim/build-portable/` without assembling the AppImage.
+Run `./packaging/appimage/build.sh --payload-only` to build the same portable libraries and executables in `build-portable/` without assembling the AppImage.
 
 ## Source layout
 
-- `src/`: the single accepted transport implementation: dispatch, display lease, buffer lifecycle and swapchain.
-- `patches/steamvr/`: independent, build-guarded SteamVR repairs.
-- `shim/launcher.cpp`: dGPU launch environment and bounded session-log retention.
-- `shim/appimage/`: installer, diagnostics, removal protocol and portable build/assembly.
-- `shim/third_party/`: vendored installer/hash dependencies and their licenses.
+- `core/`: the runtime-agnostic transport layer: dispatch, display lease, buffer lifecycle and swapchain. `core/diag/` holds the optional diagnostics; `core/fixture/` the desktop test build.
+- `userspace/`: launcher (`launcher.cpp`), installer (`installer/`), the runtime table (`runtime.hpp`) and runtime modules (`runtimes/`), shared modules (`modules/`: GPU selection, power profile, logging, system information, processes) and vendored dependencies (`third_party/`).
+- `patches/steamvr/`: the SteamVR patch layer, the vrserver repair driver and the patch registry (`registry.hpp`).
+- `packaging/appimage/`: removal protocol and portable build/assembly.
 
 GPL-3.0-or-later. Vendored dependencies retain their notices.

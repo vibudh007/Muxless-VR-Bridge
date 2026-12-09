@@ -46,7 +46,7 @@ static void cleanup(VkDevice device) {
 }
 static bool enabled() {
   static const bool value = []() {
-    std::ifstream file(patchConfigDirectory() + "/shader-compat.enabled");
+    std::ifstream file(patchConfigDirectory() + "/" + steamvrPatches::shaderCompat.file);
     std::string text;
     std::getline(file, text);
     return text == "1";

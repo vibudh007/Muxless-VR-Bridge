@@ -2,7 +2,8 @@
 // Shared pieces for locating repair bytes in a SteamVR file. Each repair finds
 // its bytes from the file's own structure, never from fixed offsets, so a
 // SteamVR update either still matches exactly or is not recognized.
-// Exception-free, so the vrserver driver can include it.
+// The vrserver driver includes it for its declarations only; it never calls
+// the parts that allocate.
 
 #include <cstddef>
 #include <cstdint>

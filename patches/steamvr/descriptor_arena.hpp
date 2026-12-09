@@ -130,6 +130,4 @@ public:
   for(size_t i=1;i<r->children.size();i++)driver_.destroy(driver_.device,r->children[i].handle,r->callbacks());
   driver_.destroy(driver_.device,pool,a);
  }
- // VkDevice destruction implicitly destroys its children; do not issue stale calls.
- void forget(){std::lock_guard<std::mutex>l(registryLock_);roots_.clear();}
 };

@@ -76,6 +76,12 @@ inline bool install() {
         if (search.count != total) return false;
         auto* stubs = static_cast<unsigned char*>(codePatch::nearPage(reinterpret_cast<uintptr_t>(search.found[0])));
         if (!stubs) return false;
+        // Every call site must reach the stubs with a 32-bit displacement.
+        for (size_t i = 0; i < total; ++i) {
+            const auto distance = int64_t(reinterpret_cast<uintptr_t>(stubs)) -
+                                  int64_t(reinterpret_cast<uintptr_t>(search.found[i]) + 5);
+            if (distance < INT32_MIN + 64 || distance > INT32_MAX - 64) { munmap(stubs, codePatch::pageSize()); return false; }
+        }
         const auto page = codePatch::pageSize();
 
         // Per register: xor esi,esi; xchg rsi,[reg+0x580]; ret.

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Muxless VR Bridge
+Comment=Install and diagnose cross-GPU VR headset presentation
+Exec=muxless-vr-bridge-manager
+Icon=muxless-vr-bridge
+Terminal=true
+Categories=Utility;
