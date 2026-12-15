@@ -21,8 +21,14 @@ inline bool claims(const Launch&l){
     }
     return false;
 }
-inline pid_t prepare(const Launch&l){
-    if(l.steam)requireDgpuSteam(l.gpu);
+inline Prepared prepare(const Launch&l){
+    if(l.steam){
+        requireDgpuSteam(l.gpu);
+        // Steam's runtime container then imports the host's active OpenXR
+        // runtime, whichever it is: SteamVR's, or a bridged Monado's while it
+        // runs. Inert when none is active; an explicit value is kept.
+        setenv("PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES","1",0);
+    }
     unsetenv("DISABLE_MUXLESS_STEAMVR_PATCHES");
     auto config=l.root.parent_path()/"patches";
     setenv("MUXLESS_STEAMVR_PATCH_CONFIG",config.c_str(),1);
@@ -35,7 +41,7 @@ inline pid_t prepare(const Launch&l){
     // Wine-based headset driver hosts otherwise log every stub call at high
     // rates. Proton already defaults games to this; an explicit value is kept.
     if(!l.steam)setenv("WINEDEBUG","-all",0);
-    return 0;
+    return {};
 }
 inline std::string installed(){
     try{auto d=discover();return !d.steamvr.empty()&&std::filesystem::exists(d.steamvr/"bin/linux64/vrcompositor")?d.steamvr.string():std::string();}

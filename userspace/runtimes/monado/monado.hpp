@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Monado: a game wrapped as `wmr-gpu-bridge %command%` while no SteamVR
-// session runs. The launcher starts monado-service under the bridge (unless
-// one already serves) as the game's companion, which stops with the game, and
-// points the game at Monado for each architecture it may load. Monado itself
-// is used as installed.
+// Monado, two ways:
+// - The service itself, or Envision, wrapped as `wmr-gpu-bridge monado-service`
+//   or `wmr-gpu-bridge envision`: the service carries the bridge, and while it
+//   runs Monado is the active runtime the standard way, so games need nothing.
+// - A game wrapped as `wmr-gpu-bridge %command%` while no SteamVR session runs:
+//   the launcher starts monado-service under the bridge (unless one already
+//   serves) as the game's companion, which stops with the game, and points the
+//   game at Monado for each architecture it may load.
+// Monado itself is used as installed.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +26,7 @@
 #include "../../launch.hpp"
 #include "../../modules/paths.hpp"
 #include "../../modules/process.hpp"
+#include "../../modules/published.hpp"
 #include "../../third_party/nlohmann/json.hpp"
 namespace monado {
 namespace fs = std::filesystem;
@@ -76,6 +81,7 @@ inline fs::path ownManifest(const fs::path &binary) {
 struct Client {
     const char *platform; // The architecture, as the dynamic loader's $PLATFORM names it.
     fs::path library;
+    fs::path manifest; // The manifest that names it.
 };
 
 // A library's architecture, or null.
@@ -144,7 +150,7 @@ inline std::vector<Client> clients(const fs::path &binary) {
         for (const auto &library : libraries(manifest))
             if (const char *arch = platform(library);
                 arch && std::none_of(found.begin(), found.end(), [&](const Client &c) { return !std::strcmp(c.platform, arch); }))
-                found.push_back({arch, library});
+                found.push_back({arch, library, manifest});
     return found;
 }
 
@@ -186,8 +192,11 @@ inline fs::path combined(const std::vector<Client> &clients) {
 inline fs::path layer() {
     const auto data = dataHome();
     std::error_code ec;
-    for (const fs::path &root : {data / "xrizer", fs::path("/usr/lib64/xrizer"), fs::path("/usr/lib/xrizer"),
-                                 data / "opencomposite", fs::path("/usr/lib64/opencomposite/runtime"),
+    // The system locations are Envision's, so both pick the same layer.
+    for (const fs::path &root : {data / "xrizer", fs::path("/opt/xrizer"), fs::path("/usr/lib64/xrizer/runtime"),
+                                 fs::path("/usr/lib/xrizer/runtime"), fs::path("/usr/lib64/xrizer"),
+                                 fs::path("/usr/lib/xrizer"), data / "opencomposite",
+                                 fs::path("/opt/opencomposite"), fs::path("/usr/lib64/opencomposite/runtime"),
                                  fs::path("/usr/lib/opencomposite/runtime")})
         if (fs::exists(root / "bin/linux64/vrclient.so", ec))
             return root;
@@ -220,9 +229,15 @@ inline std::string coverage(const std::vector<Client> &found, const fs::path &op
 
 inline bool steamvrSession() { return !process::ids("vrserver").empty() || !process::ids("vrcompositor").empty(); }
 
+// The service, or Envision, which starts it with its own environment.
+inline bool serviceLaunch(const Launch &l) {
+    const auto name = fs::path(l.command[0]).filename();
+    return name == "monado-service" || name == "envision";
+}
+
 inline bool claims(const Launch &l) {
     try {
-        return !l.steam && !steamvrSession() && !service().empty();
+        return !l.steam && (serviceLaunch(l) || (!steamvrSession() && !service().empty()));
     } catch (const std::exception &) {
         return false;
     }
@@ -251,7 +266,8 @@ inline void checkRunning() {
             bridged |= variable == "V3_ENABLE_LAYER=1";
         if (!bridged)
             std::fprintf(stderr, "Muxless VR Bridge: monado-service (PID %s) runs without the bridge; stop it and "
-                                 "relaunch the game so the bridge starts Monado\n",
+                                 "relaunch the game so the bridge starts Monado, or start Envision as "
+                                 "'wmr-gpu-bridge envision'\n",
                          dir.filename().c_str());
     });
     if (!running)
@@ -260,8 +276,58 @@ inline void checkRunning() {
                              "systemctl --user disable --now monado.socket\n");
 }
 
+// WMR hand tracking aborts the service when its models are missing: leave it
+// off then, unless the user (or Envision's settings) chose.
+inline void handTracking() {
+    std::error_code ec;
+    if (!getenv("WMR_HANDTRACKING") && !fs::exists(dataHome() / "monado/hand-tracking-models", ec))
+        setenv("WMR_HANDTRACKING", "0", 1);
+}
+
+// A Samsung Odyssey or Odyssey+ (one USB identity) is connected.
+inline bool samsungOdyssey() {
+    std::error_code ec;
+    for (fs::directory_iterator entry("/sys/bus/usb/devices", ec), end; !ec && entry != end; entry.increment(ec))
+        if (paths::read(entry->path() / "idVendor").rfind("04e8", 0) == 0 &&
+            paths::read(entry->path() / "idProduct").rfind("7312", 0) == 0)
+            return true;
+    return false;
+}
+
+// Built from the headset's factory data alone, Monado's tracker allows the IMU
+// bias to drift a hundred times too freely, and position runs away. Basalt
+// ships a profile tuned on an Odyssey+; Samsung headsets track with it unless
+// the user chose a tracker config.
+inline void tracking(const fs::path &binary) {
+    try {
+        if (getenv("SLAM_CONFIG") || !samsungOdyssey())
+            return;
+        std::error_code ec;
+        for (const auto &dir : {binary.parent_path().parent_path() / "share/basalt", fs::path("/usr/share/basalt")}) {
+            const auto calibration = dir / "msdmo_calib.json", settings = dir / "msdmo_config.json";
+            if (!fs::exists(calibration, ec) || !fs::exists(settings, ec))
+                continue;
+            const auto config = runtimeDir() / "muxless-vr-bridge/basalt-odyssey.toml";
+            const auto staged = config.string() + "." + std::to_string(getpid());
+            fs::create_directories(config.parent_path());
+            if (!(std::ofstream(staged) << "show-gui=0\ncam-calib=" << calibration << "\nconfig-path=" << settings
+                                        << "\nmarg-data=\"\"\nprint-queue=0\nuse-double=0\ndeterministic=0\nnum-threads=1\n"))
+                throw std::runtime_error("cannot write " + staged);
+            fs::rename(staged, config);
+            setenv("SLAM_CONFIG", config.c_str(), 1);
+            std::fprintf(stderr, "Muxless VR Bridge: Monado tracks with Basalt's Odyssey+ profile (%s)\n", dir.c_str());
+            return;
+        }
+        std::fprintf(stderr, "Muxless VR Bridge: Basalt's Odyssey+ profile (share/basalt/msdmo_*.json) is missing; "
+                             "Monado's position tracking will drift away\n");
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Muxless VR Bridge: cannot set Monado's tracker profile (%s)\n", e.what());
+    }
+}
+
 // Starts monado-service with this environment; returns its PID, or 0.
 inline pid_t start(const fs::path &binary, const std::string &socketFile) {
+    tracking(binary);
     const pid_t launcher = getpid(), child = fork();
     if (child < 0)
         return 0;
@@ -275,10 +341,7 @@ inline pid_t start(const fs::path &binary, const std::string &socketFile) {
         // never ends and never delivers input.
         if (int keep[2]; !pipe(keep))
             dup2(keep[0], STDIN_FILENO);
-        // Its hand tracking aborts the service when the models are missing.
-        std::error_code ec;
-        if (!getenv("WMR_HANDTRACKING") && !fs::exists(dataHome() / "monado/hand-tracking-models", ec))
-            setenv("WMR_HANDTRACKING", "0", 1);
+        handTracking();
         execl(binary.c_str(), binary.c_str(), nullptr);
         _exit(127);
     }
@@ -299,10 +362,54 @@ inline void addPath(const char *variable, const std::string &value, bool front =
     setenv(variable, (rest.empty() ? value : front ? value + ":" + rest : rest + ":" + value).c_str(), 1);
 }
 
-inline pid_t prepare(const Launch &l) {
+// Monado as the active runtime while the service launch runs: for each
+// architecture with a client (active_runtime.<arch>.json, which OpenXR loaders
+// prefer over active_runtime.json, so SteamVR's and Envision's own entry stays
+// as it is), and as OpenVR's first runtime through the OpenVR layer.
+inline bool publish(const fs::path &binary, const fs::path &command) {
+    const auto found = clients(binary);
+    std::vector<std::pair<fs::path, published::State>> changes;
+    const auto config = paths::xdg("XDG_CONFIG_HOME", paths::home() / ".config");
+    for (const auto &client : found)
+        changes.push_back({config / "openxr/1" / ("active_runtime." + std::string(client.platform) + ".json"),
+                           published::symlink(client.manifest)});
+    const auto openvr = layer();
+    const auto registry = config / "openvr/openvrpaths.vrpath";
+    try {
+        std::error_code ec;
+        auto entries = fs::exists(registry, ec) ? nlohmann::json::parse(paths::read(registry)) : nlohmann::json::object();
+        auto runtimes = nlohmann::json::array({openvr.string()});
+        for (const auto &entry : entries.value("runtime", nlohmann::json::array()))
+            if (entry != openvr.string())
+                runtimes.push_back(entry);
+        entries["runtime"] = runtimes;
+        entries.emplace("jsonid", "vrpathreg");
+        entries.emplace("version", 1);
+        if (!openvr.empty())
+            changes.push_back({registry, published::content(entries.dump(1, '\t'))});
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "Muxless VR Bridge: %s is unreadable (%s); OpenVR games are not pointed at Monado\n",
+                     registry.c_str(), e.what());
+    }
+    if (!published::apply(changes)) {
+        std::fprintf(stderr, "Muxless VR Bridge: another bridged Monado is published; this one is not\n");
+        return false;
+    }
+    std::fprintf(stderr, "Muxless VR Bridge: Monado is the active runtime until %s exits (%s)\n",
+                 command.filename().c_str(), coverage(found, openvr).c_str());
+    return true;
+}
+
+inline Prepared prepare(const Launch &l) {
     const auto binary = service();
+    if (serviceLaunch(l)) {
+        handTracking();
+        tracking(binary);
+        return {0, publish(binary, l.command[0])};
+    }
     const auto socketFile = socketPath();
-    pid_t companion = 0;
+    Prepared prepared;
+    pid_t &companion = prepared.companion;
     if (process::listening(socketFile)) {
         std::fprintf(stderr, "Muxless VR Bridge: using the running monado-service\n");
         checkRunning();
@@ -353,7 +460,7 @@ inline pid_t prepare(const Launch &l) {
     addPath("PRESSURE_VESSEL_FILESYSTEMS_RW", socketFile);
     if (!openvr.empty())
         setenv("VR_OVERRIDE", visible(openvr).c_str(), 0);
-    return companion;
+    return prepared;
 }
 
 inline std::string installed() {

@@ -41,7 +41,7 @@ constexpr const char*legacyLayerSwitches[]{"DISABLE_MUXLESS_MINIMAL","DISABLE_WM
 // this process stays the one its caller waits on: the command runs as its
 // child, termination requests reach the command, and the companion stops when
 // the command ends.
-static int runWith(char**command,pid_t companion){
+static int runWith(char**command,pid_t companion=0){
     sigset_t watched,old;sigemptyset(&watched);
     for(int s:{SIGCHLD,SIGINT,SIGTERM,SIGHUP,SIGQUIT})sigaddset(&watched,s);
     std::signal(SIGCHLD,SIG_DFL);sigprocmask(SIG_BLOCK,&watched,&old);
@@ -52,9 +52,11 @@ static int runWith(char**command,pid_t companion){
     for(int signal;child>0;)
         if((signal=sigwaitinfo(&watched,nullptr))==SIGCHLD){if(waitpid(child,&status,WNOHANG)==child)break;}
         else if(signal>0)kill(child,signal);
-    kill(companion,SIGTERM);
-    for(int i=0;i<100&&waitpid(companion,nullptr,WNOHANG)==0;i++)std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if(waitpid(companion,nullptr,WNOHANG)==0){kill(companion,SIGKILL);waitpid(companion,nullptr,0);}
+    if(companion>0){
+        kill(companion,SIGTERM);
+        for(int i=0;i<100&&waitpid(companion,nullptr,WNOHANG)==0;i++)std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if(waitpid(companion,nullptr,WNOHANG)==0){kill(companion,SIGKILL);waitpid(companion,nullptr,0);}
+    }
     return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
 }
 static void activate(const gpuLaunch::Plan&gpu) {
@@ -170,10 +172,16 @@ int main(int argc,char**argv){try{
     const auto runtime=std::find_if(std::begin(runtimes),std::end(runtimes),[&](const Runtime&r){return r.claims(launch);});
     std::fprintf(stderr,"Muxless VR Bridge: runtime %s\n",runtime!=std::end(runtimes)?runtime->id:"none claimed; generic launch");
     // A runtime module that fails leaves the launch generic rather than stopping it.
-    pid_t companion=0;
-    if(runtime!=std::end(runtimes))try{companion=runtime->prepare(launch);}
+    // Files a launcher that died left changed are put back first.
+    published::recover();
+    Prepared prepared;
+    if(runtime!=std::end(runtimes))try{prepared=runtime->prepare(launch);}
     catch(const std::exception&e){std::fprintf(stderr,"Muxless VR Bridge: runtime %s setup failed (%s); launching unchanged\n",runtime->id,e.what());}
-    if(companion>0)return runWith(command.data(),companion);
+    if(prepared.companion>0||prepared.published){
+        const int status=runWith(command.data(),prepared.companion);
+        if(prepared.published)published::restore();
+        return status;
+    }
     if(steam){std::vector<char*>args{const_cast<char*>("steam")};for(int i=2;i<argc;i++)args.push_back(argv[i]);args.push_back(nullptr);execvp("steam",args.data());}
     else execvp(command[0],command.data());
     std::perror("Cannot launch command");return 127;

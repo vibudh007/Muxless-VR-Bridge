@@ -13,11 +13,14 @@ struct Launch {
     std::filesystem::path self;  // This launcher.
     std::vector<char *> &command; // The wrapped command, null-terminated; a module may edit it.
 };
+// What a runtime set up for a launch beyond its environment.
+struct Prepared {
+    pid_t companion = 0; // A service started for this launch, stopped when the command ends.
+    bool published = false; // Files changed while the command runs (modules/published.hpp).
+};
 struct Runtime {
     const char *id;
     bool (*claims)(const Launch &);    // Is this launch for this runtime?
-    // Environment before the command runs; returns the PID of a companion
-    // service it started for this launch, else 0.
-    pid_t (*prepare)(const Launch &);
+    Prepared (*prepare)(const Launch &); // Environment and files before the command runs.
     std::string (*installed)();        // Installation directory, or empty.
 };
