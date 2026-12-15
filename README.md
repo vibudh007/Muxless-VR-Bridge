@@ -151,7 +151,7 @@ If FUSE is unavailable, prefix AppImage commands with `APPIMAGE_EXTRACT_AND_RUN=
 
 ## SteamVR troubleshooting
 
-With Steam and SteamVR closed, run `./Muxless-VR-Bridge-0.3.2-alpha-x86_64.AppImage --steamvr-tuning` to apply both overrides below. This is optional and can also be run through the installed launcher.
+With Steam and SteamVR closed, run `./Muxless-VR-Bridge-0.4.0-x86_64.AppImage --steamvr-tuning` to apply both overrides below. This is optional and can also be run through the installed launcher.
 
 Both settings below go inside the existing `"steamvr"` object in `~/.local/share/Steam/config/steamvr.vrsettings` for the default native Steam install. Close SteamVR before editing the file, then launch SteamVR through the bridge as usual. Remove an override to restore its default behavior.
 
